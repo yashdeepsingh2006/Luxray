@@ -1,0 +1,8 @@
+{
+  "files": [],
+  "references": [
+    { "path": "./packages/shared" },
+    { "path": "./apps/capture-worker/tsconfig.build.json" }
+  ]
+}
+

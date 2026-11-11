@@ -1,0 +1,25 @@
+{
+  "name": "@luxray/capture-worker",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Browser network traffic capture worker for Luxray",
+  "type": "module",
+  "main": "./dist/index.js",
+  "scripts": {
+    "build": "tsc -b tsconfig.build.json",
+    "clean": "tsc -b tsconfig.build.json --clean",
+    "start": "node dist/index.js",
+    "test": "node --experimental-strip-types --test test/**/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "install:browsers": "playwright install chromium"
+  },
+  "dependencies": {
+    "@luxray/shared": "workspace:*",
+    "playwright": "^1.51.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "typescript": "^5.7.3"
+  }
+}
+
