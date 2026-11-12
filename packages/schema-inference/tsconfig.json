@@ -1,0 +1,18 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "lib": ["ES2022", "DOM"]
+  },
+  "references": [
+    {
+      "path": "../shared"
+    },
+    {
+      "path": "../normalization/tsconfig.build.json"
+    }
+  ],
+  "include": ["src/**/*", "test/**/*"]
+}
+

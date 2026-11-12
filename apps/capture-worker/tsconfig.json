@@ -8,6 +8,9 @@
   "references": [
     {
       "path": "../../packages/shared"
+    },
+    {
+      "path": "../../packages/normalization/tsconfig.build.json"
     }
   ],
   "include": ["src/**/*", "test/**/*"]
