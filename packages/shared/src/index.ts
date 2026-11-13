@@ -347,3 +347,146 @@ export interface EndpointSchemaAggregate {
   readonly responses: Record<number, Record<string, InferredResponseDefinition>>;
   readonly lastUpdatedAt: number;
 }
+
+/**
+ * Canonical classification types for RESTful API endpoints.
+ */
+export type EndpointClassificationType =
+  | 'COLLECTION_READ'
+  | 'RESOURCE_READ'
+  | 'RESOURCE_CREATE'
+  | 'RESOURCE_UPDATE'
+  | 'RESOURCE_DELETE'
+  | 'NESTED_COLLECTION_READ'
+  | 'NESTED_RESOURCE_READ'
+  | 'ACTION'
+  | 'UNKNOWN';
+
+/**
+ * Structural topology relationship between HTTP endpoint routes.
+ * Distinct from entity-level data model cardinality.
+ */
+export type EndpointTopologyType =
+  | 'COLLECTION_TO_INSTANCE'    // e.g. GET /users -> GET /users/:id
+  | 'PARENT_TO_CHILD_PATH'      // e.g. GET /users/:id -> GET /users/:id/orders
+  | 'ACTION_DISPATCH'           // e.g. GET /users/:id -> POST /users/:id/activate
+  | 'CROSS_RESOURCE_REFERENCE'; // e.g. GET /users/:id <-> POST /orders
+
+/**
+ * Entity-level data relationship cardinality.
+ * Strictly set to UNKNOWN unless empirical observations or schema constraints prove cardinality.
+ */
+export type EntityCardinality =
+  | 'ONE_TO_ONE'
+  | 'ONE_TO_MANY'
+  | 'MANY_TO_ONE'
+  | 'MANY_TO_MANY'
+  | 'UNKNOWN';
+
+/**
+ * Resource-level semantic relationship between API resources.
+ * Distinct from endpoint routing topology (how routes relate) and entity cardinality (data model constraints).
+ */
+export type RelationshipType =
+  | 'COLLECTION_INSTANCE'  // Collection view to instance view of the same resource (e.g. GET /users -> GET /users/:id)
+  | 'PARENT_CHILD'          // Structural containment between distinct parent and child resources (e.g. /users/:id/orders)
+  | 'REFERENCES'            // Cross-resource property reference (e.g. order.userId -> user.id)
+  | 'ACTION'                // Action execution / operation on a resource instance (e.g. POST /users/:id/activate)
+  | 'UNKNOWN'
+  /** @deprecated Use cardinality='ONE_TO_MANY' or type='COLLECTION_INSTANCE' */
+  | 'ONE_TO_MANY'
+  /** @deprecated Use cardinality='MANY_TO_ONE' */
+  | 'MANY_TO_ONE'
+  /** @deprecated Use cardinality='ONE_TO_ONE' */
+  | 'ONE_TO_ONE'
+  /** @deprecated Use cardinality='MANY_TO_MANY' */
+  | 'MANY_TO_MANY';
+
+/**
+ * Lifecycle status of a discovered API relationship.
+ * Inferred relationships must never automatically transition to confirmed without explicit human/consumer approval.
+ */
+export type RelationshipStatus = 'INFERRED' | 'CONFIRMED' | 'REJECTED';
+
+/**
+ * Categorical kind of evidence supporting or contradicting a relationship.
+ */
+export type EvidenceKind =
+  | 'PATH_HIERARCHY'
+  | 'IDENTIFIER_NAME_MATCH'
+  | 'SCHEMA_TYPE_MATCH'
+  | 'SAMPLE_VALUE_OVERLAP'
+  | 'MULTI_OBSERVATION_CONSISTENCY'
+  | 'CONTRADICTION';
+
+/**
+ * Structured evidence record documenting specific heuristic signals.
+ */
+export interface EvidenceRecord {
+  readonly kind: EvidenceKind;
+  readonly weight: number;
+  readonly description: string;
+  readonly details?: Record<string, unknown>;
+}
+
+/**
+ * Confidence tier classification for discovered relationships.
+ */
+export type RelationshipConfidenceTier = 'LOW' | 'MEDIUM' | 'HIGH';
+
+/**
+ * Confidence score model with explainable reasons and penalties.
+ */
+export interface RelationshipConfidence {
+  readonly score: number; // 0.0 to 1.0
+  readonly tier: RelationshipConfidenceTier;
+  readonly reasons: readonly string[];
+  readonly penalties: readonly string[];
+}
+
+/**
+ * Resource candidate identified from path segmentation.
+ */
+export interface ResourceCandidate {
+  readonly name: string;
+  readonly pluralName: string;
+  readonly rawSegment: string;
+  readonly path: string;
+  readonly isNested: boolean;
+  readonly parentResource?: string;
+}
+
+/**
+ * Endpoint classification details.
+ */
+export interface EndpointClassification {
+  readonly endpointId: string;
+  readonly method: HttpMethod | string;
+  readonly pathTemplate: string;
+  readonly type: EndpointClassificationType;
+  readonly primaryResource?: ResourceCandidate;
+  readonly nestedResource?: ResourceCandidate;
+  readonly actionName?: string;
+  readonly confidence: number;
+}
+
+/**
+ * Represents a discovered relationship between two API endpoints.
+ */
+export interface ApiRelationship {
+  readonly id: string;
+  readonly sourceEndpointId: string;
+  readonly targetEndpointId: string;
+  readonly type: RelationshipType;
+  readonly topology?: EndpointTopologyType;
+  readonly cardinality?: EntityCardinality;
+  readonly status: RelationshipStatus;
+  readonly confidence: RelationshipConfidence;
+  readonly evidence: readonly EvidenceRecord[];
+  readonly sourceProperty?: string;
+  readonly targetProperty?: string;
+  readonly metadata?: Record<string, unknown>;
+  readonly discoveredAt: number;
+  readonly updatedAt: number;
+}
+

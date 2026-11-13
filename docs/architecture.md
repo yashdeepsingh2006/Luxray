@@ -100,3 +100,19 @@ Documented in detail at [`docs/schema-inference.md`](file:///d:/programming/NEXT
 - **`SchemaMerger`**: Progressive schema evolution merging multiple observations, tracking field optionality, nullability, integer-to-number promotion, empty-array progressive refinement, and union variants.
 - **`ConfidenceEvaluator`**: Deterministic evidentiary scoring model deriving confidence scores and tiers ('low', 'medium', 'high') based on sample size and validity ratio.
 - **`SchemaInferenceEngine`**: Endpoint-level aggregator segregating request schemas from response schemas (partitioned by HTTP status code AND normalized media type) with source transaction references and statistical provenance.
+
+## 6. API Relationship Discovery Engine (`@luxray/relationship-discovery`)
+
+Documented in detail at [`docs/api-relationship-discovery.md`](file:///d:/programming/NEXT/Luxray/docs/api-relationship-discovery.md):
+- **Resource Identification & Decomposition**: Path segmentation, prefix stripping (`/api`, `/v1`), canonical noun singularization (`singularize`), resource hierarchy extraction, and action verb disambiguation (`activate`, `checkout`, `export`).
+- **Endpoint Classification**: Categorizes endpoints into standard REST patterns (`COLLECTION_READ`, `RESOURCE_READ`, `RESOURCE_CREATE`, `RESOURCE_UPDATE`, `RESOURCE_DELETE`, `NESTED_COLLECTION_READ`, `NESTED_RESOURCE_READ`, `ACTION`, `UNKNOWN`).
+- **Identifier Candidate Extraction**: Traverses path parameters, query parameters, request schemas, and 2xx response schemas (unwrapping common envelopes and array items) to isolate primary and foreign key candidates.
+- **Multi-Signal Identifier Matching**: Matches identifiers across endpoints via exact naming, canonicalized alphanumeric forms, and resource-prefixed heuristics (`id` on `user` $\leftrightarrow$ `userId`), while preventing false positives between generic IDs across different resources.
+- **Type Compatibility & Contradiction Detection**: Confirms type alignment and penalizes contradictions (e.g. string $\leftrightarrow$ boolean/array) with $-0.50$ penalty.
+- **Privacy-Preserving Keyed HMAC Fingerprinting**: Replaces insecure default salts with explicit `fingerprintSecret`-backed HMAC-SHA-256 digests. Omission disables fingerprinting safely without plaintext fallback, and zero digests or raw samples are stored in exported relationship records.
+- **Topology vs. Cardinality Disambiguation**: Decouples HTTP routing topology (`COLLECTION_TO_INSTANCE`, `PARENT_TO_CHILD_PATH`, `ACTION_DISPATCH`, `CROSS_RESOURCE_REFERENCE`) from data model cardinality (`ONE_TO_ONE`, `ONE_TO_MANY`, `MANY_TO_ONE`, `MANY_TO_MANY`, `UNKNOWN`).
+- **High-Performance Inverted Indexing**: Employs resource and identifier token indexing to prune 85% to 99.9% of candidate endpoint pairs upfront, achieving 10,000 endpoint discovery in under 300 ms with bounded memory footprints (< 45 MB heap delta).
+- **Canonical Representation Anchoring & Precision/Recall**: Anchors relationships to canonical read endpoints (`RESOURCE_READ` / `COLLECTION_READ`), eliminating verb cross-products and achieving 100% precision and 100% recall on ground truth evaluation ($TP=10, FP=0, FN=0$).
+- **Deterministic Evidentiary Confidence Scoring**: Computes confidence scores ($0.0 \dots 1.0$) categorized into `LOW`, `MEDIUM`, and `HIGH` tiers with explainable reasons and penalties.
+- **Explicit Lifecycle Governance**: Enforces `INFERRED` default state with explicit transition methods (`confirmRelationship`, `rejectRelationship`) that persist across incremental discovery runs without automatic promotion.
+

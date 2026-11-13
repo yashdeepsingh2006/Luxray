@@ -4,6 +4,7 @@
     { "path": "./packages/shared" },
     { "path": "./packages/normalization/tsconfig.build.json" },
     { "path": "./packages/schema-inference/tsconfig.build.json" },
+    { "path": "./packages/relationship-discovery/tsconfig.build.json" },
     { "path": "./apps/capture-worker/tsconfig.build.json" }
   ]
 }
