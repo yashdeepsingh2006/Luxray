@@ -1,0 +1,24 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "outDir": "./dist",
+    "rootDir": "./src",
+    "composite": true,
+    "tsBuildInfoFile": "./dist/tsconfig.tsbuildinfo"
+  },
+  "references": [
+    {
+      "path": "../shared"
+    },
+    {
+      "path": "../normalization/tsconfig.build.json"
+    },
+    {
+      "path": "../schema-inference/tsconfig.build.json"
+    },
+    {
+      "path": "../relationship-discovery/tsconfig.build.json"
+    }
+  ],
+  "include": ["src/**/*"]
+}

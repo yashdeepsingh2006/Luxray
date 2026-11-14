@@ -1,0 +1,33 @@
+{
+  "name": "@luxray/openapi-generator",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Deterministic OpenAPI Specification Generator for Luxray",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b tsconfig.build.json",
+    "clean": "tsc -b tsconfig.build.json --clean",
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test test/**/*.test.ts"
+  },
+  "dependencies": {
+    "@luxray/normalization": "workspace:*",
+    "@luxray/relationship-discovery": "workspace:*",
+    "@luxray/schema-inference": "workspace:*",
+    "@luxray/shared": "workspace:*"
+  },
+  "devDependencies": {
+    "@readme/openapi-parser": "^10.0.0",
+    "@types/node": "^22.13.0",
+    "typescript": "^5.7.3",
+    "yaml": "^2.9.1"
+  }
+}

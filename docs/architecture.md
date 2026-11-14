@@ -116,3 +116,16 @@ Documented in detail at [`docs/api-relationship-discovery.md`](file:///d:/progra
 - **Deterministic Evidentiary Confidence Scoring**: Computes confidence scores ($0.0 \dots 1.0$) categorized into `LOW`, `MEDIUM`, and `HIGH` tiers with explainable reasons and penalties.
 - **Explicit Lifecycle Governance**: Enforces `INFERRED` default state with explicit transition methods (`confirmRelationship`, `rejectRelationship`) that persist across incremental discovery runs without automatic promotion.
 
+## 7. OpenAPI Specification Generator (`@luxray/openapi-generator`)
+
+Documented in detail at [`docs/openapi-generator.md`](file:///d:/programming/NEXT/Luxray/docs/openapi-generator.md):
+- **OAS 3.1.0 & 3.0.3 Target Dialects**: Generates standards-compliant OpenAPI 3.1.0 documents (using JSON Schema 2020-12 dialect and `type: ['string', 'null']`) or OpenAPI 3.0.3 documents (using `nullable: true`).
+- **Path & Parameter Mapping**: Translates Express-style route parameters (`/users/:userId`) into OpenAPI URI templates (`/users/{userId}`) and synthesizes deterministic, RESTful `operationId`s and tags.
+- **Parameter Schema Inference**: Heuristically detects scalar types and formats (UUID, integer, string) for path parameters based on observed request URL samples, and converts query parameter metadata into OpenAPI `ParameterObject`s with requiredness, types, and sample examples.
+- **Request & Response Body Conversion**: Converts `InferredSchema` IR into OpenAPI `RequestBodyObject` and `ResponsesObject`, supporting multiple media types, status codes, and empty `204 No Content` responses.
+- **Component Schema Extraction & Deduplication**: Emits recurring entity object schemas to `components.schemas` via structural fingerprinting (`computeSchemaFingerprint`), replacing redundant definitions with `$ref: '#/components/schemas/{Name}'`.
+- **OpenAPI 3 Link Generation**: Translates discovered API relationships into OpenAPI `LinkObject`s attached to operation responses (linking e.g. `order.userId` to `getUserById`), complete with runtime parameter expressions (`$response.body#/userId`).
+- **Analytical Metadata Extensions**: Embeds non-intrusive `x-luxray-*` extension fields documenting observation counts, response latency statistics, confidence scores, and entity IDs.
+- **Zero-Dependency Native Serialization**: High-performance serializers for formatted JSON and clean, valid YAML without external runtime dependencies.
+
+
