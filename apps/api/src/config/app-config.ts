@@ -31,6 +31,8 @@ export interface AppConfig {
   readonly allowRegistration: boolean;
   /** Maximum registration attempts accepted per client IP per hour. */
   readonly registrationLimitPerHour: number;
+  /** How long an execution agent may hold a task lease without renewing it. */
+  readonly taskLeaseTtlSeconds: number;
   readonly isProduction: boolean;
 }
 
@@ -164,6 +166,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     errors,
   );
 
+  const taskLeaseTtlSeconds = parsePositiveInt(
+    env.TASK_LEASE_TTL_SECONDS,
+    300,
+    'TASK_LEASE_TTL_SECONDS',
+    errors,
+  );
+
   if (errors.length > 0) {
     throw new ConfigurationError(`Invalid configuration:\n  - ${errors.join('\n  - ')}`);
   }
@@ -185,6 +194,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     heartbeatTimeoutMs,
     allowRegistration,
     registrationLimitPerHour,
+    taskLeaseTtlSeconds,
     isProduction,
   });
 }

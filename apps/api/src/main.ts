@@ -26,7 +26,9 @@ async function bootstrap(): Promise<void> {
   app.enableCors({
     origin: config.corsOrigins.includes('*') ? true : [...config.corsOrigins],
     credentials: true,
-    allowedHeaders: ['Authorization', 'Content-Type'],
+    // Idempotency-Key is part of the dashboard's task-creation contract, so it
+    // must survive the browser's CORS preflight.
+    allowedHeaders: ['Authorization', 'Content-Type', 'Idempotency-Key'],
     methods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
   });
 

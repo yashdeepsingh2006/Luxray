@@ -4,6 +4,8 @@ import { PostgresIdentityRepository } from '../../modules/identity/postgres-iden
 import { EmailAlreadyRegisteredError } from '../../modules/identity/domain';
 import { PostgresAgentRepository } from '../../modules/agents/storage/postgres-agent.repository';
 import { AgentEntity } from '../../modules/agents/domain/agent.entity';
+import { PostgresTaskRepository } from '../../modules/tasks/storage/postgres-task.repository';
+import { ExplorationTaskEntity } from '../../modules/tasks/domain/exploration-task.entity';
 import { testConfig } from '../../test-support/test-config';
 
 /**
@@ -32,6 +34,7 @@ describeWithDatabase('PostgreSQL adapters (integration)', () => {
   let db: DatabaseService;
   let identity: PostgresIdentityRepository;
   let agents: PostgresAgentRepository;
+  let tasks: PostgresTaskRepository;
 
   beforeAll(async () => {
     db = new DatabaseService(testConfig({ databaseUrl }));
@@ -45,8 +48,11 @@ describeWithDatabase('PostgreSQL adapters (integration)', () => {
   beforeEach(async () => {
     identity = new PostgresIdentityRepository(db);
     agents = new PostgresAgentRepository(db);
+    tasks = new PostgresTaskRepository(db);
 
-    await db.query('TRUNCATE agents, workspace_members, workspaces, users CASCADE');
+    await db.query(
+      'TRUNCATE exploration_task_events, exploration_task_checkpoints, exploration_tasks, agents, workspace_members, workspaces, users CASCADE',
+    );
   });
 
   async function seedUser(id = 'usr_1'): Promise<void> {
@@ -305,6 +311,554 @@ describeWithDatabase('PostgreSQL adapters (integration)', () => {
       expect(await agents.delete('ws_2', agent.id)).toBe(false);
       expect(await agents.delete('ws_1', agent.id)).toBe(true);
       expect(await agents.findById(agent.id)).toBeNull();
+    });
+  });
+
+  /* ==================================================================== */
+  /* Exploration tasks                                                     */
+  /* ==================================================================== */
+
+  describe('PostgresTaskRepository', () => {
+    beforeEach(async () => {
+      await seedGraph();
+    });
+
+    function makeTask(
+      overrides: Partial<ConstructorParameters<typeof ExplorationTaskEntity>[0]> = {},
+    ): ExplorationTaskEntity {
+      const now = Date.now();
+      return new ExplorationTaskEntity({
+        id: `task_${crypto.randomUUID()}`,
+        workspaceId: 'ws_1',
+        createdByUserId: 'usr_1',
+        name: 'Integration Task',
+        startUrl: 'https://example.com/',
+        scope: {
+          allowedDomains: ['example.com'],
+          maxDepth: 3,
+          maxPages: 100,
+          includeSubdomains: false,
+        },
+        explorationStatus: 'QUEUED',
+        processingStatus: 'NOT_STARTED',
+        attempts: 0,
+        maxAttempts: 3,
+        createdAt: now,
+        updatedAt: now,
+        ...overrides,
+      });
+    }
+
+    async function createTask(
+      overrides: Partial<ConstructorParameters<typeof ExplorationTaskEntity>[0]> = {},
+    ): Promise<{ task: ExplorationTaskEntity; replayed: boolean }> {
+      const task = makeTask(overrides);
+      return tasks.create({
+        task,
+        event: {
+          type: 'CREATED',
+          fromStatus: null,
+          toStatus: task.explorationStatus,
+          actorUserId: task.createdByUserId,
+          createdAt: task.createdAt,
+        },
+      });
+    }
+
+    function event(
+      type: Parameters<typeof tasks.transition>[2]['event']['type'],
+      fromStatus: ExplorationTaskEntity['explorationStatus'] | null,
+      toStatus: ExplorationTaskEntity['explorationStatus'] | null,
+      createdAt: number,
+      metadata?: Record<string, unknown>,
+    ) {
+      return {
+        type,
+        fromStatus,
+        toStatus,
+        actorUserId: 'usr_1',
+        metadata,
+        createdAt,
+      };
+    }
+
+    it('persists a task with its CREATED event for another replica', async () => {
+      const { task, replayed } = await createTask();
+      expect(replayed).toBe(false);
+
+      const otherDb = new DatabaseService(testConfig({ databaseUrl }));
+      try {
+        const other = new PostgresTaskRepository(otherDb);
+        const loaded = await other.findById('ws_1', task.id);
+        expect(loaded?.startUrl).toBe('https://example.com/');
+        expect(loaded?.explorationStatus).toBe('QUEUED');
+
+        const events = await other.listEvents('ws_1', task.id, 10);
+        expect(events).toHaveLength(1);
+        expect(events[0]).toMatchObject({
+          type: 'CREATED',
+          sequence: 1,
+          toStatus: 'QUEUED',
+        });
+      } finally {
+        await otherDb.onModuleDestroy();
+      }
+    });
+
+    it('replays an idempotency key without a second row or event', async () => {
+      const key = 'integration-key';
+      const first = await createTask({ idempotencyKey: key, requestFingerprint: 'fp' });
+      const second = await createTask({ idempotencyKey: key, requestFingerprint: 'fp' });
+
+      expect(first.replayed).toBe(false);
+      expect(second.replayed).toBe(true);
+      expect(second.task.id).toBe(first.task.id);
+
+      const count = await db.query<{ count: string }>(
+        'SELECT count(*)::text AS count FROM exploration_tasks WHERE workspace_id = $1',
+        ['ws_1'],
+      );
+      expect(Number(count.rows[0]?.count)).toBe(1);
+
+      const events = await tasks.listEvents('ws_1', first.task.id, 10);
+      expect(events.filter((entry) => entry.type === 'CREATED')).toHaveLength(1);
+    });
+
+    it('scopes an idempotency key to its workspace', async () => {
+      await seedWorkspace('ws_2');
+      const key = 'shared-key';
+      const mine = await createTask({ idempotencyKey: key, requestFingerprint: 'fp' });
+      const theirs = await createTask({
+        workspaceId: 'ws_2',
+        idempotencyKey: key,
+        requestFingerprint: 'fp',
+      });
+
+      expect(theirs.replayed).toBe(false);
+      expect(theirs.task.id).not.toBe(mine.task.id);
+      expect(theirs.task.workspaceId).toBe('ws_2');
+    });
+
+    it('serializes concurrent creates that share an idempotency key', async () => {
+      const key = 'race-key';
+      const [a, b] = await Promise.all([
+        createTask({ idempotencyKey: key, requestFingerprint: 'fp' }),
+        createTask({ idempotencyKey: key, requestFingerprint: 'fp' }),
+      ]);
+
+      expect(a.task.id).toBe(b.task.id);
+      expect([a.replayed, b.replayed].filter(Boolean)).toHaveLength(1);
+
+      const count = await db.query<{ count: string }>(
+        'SELECT count(*)::text AS count FROM exploration_tasks',
+      );
+      expect(Number(count.rows[0]?.count)).toBe(1);
+
+      const events = await tasks.listEvents('ws_1', a.task.id, 10);
+      expect(events.filter((entry) => entry.type === 'CREATED')).toHaveLength(1);
+    });
+
+    it('applies exactly one of two concurrent guarded transitions', async () => {
+      const { task } = await createTask();
+      const at = Date.now();
+
+      const results = await Promise.all([
+        tasks.transition('ws_1', task.id, {
+          from: ['QUEUED'],
+          to: 'INITIALIZING',
+          at,
+          event: event('ASSIGNED', 'QUEUED', 'INITIALIZING', at),
+        }),
+        tasks.transition('ws_1', task.id, {
+          from: ['QUEUED'],
+          to: 'PAUSED',
+          at,
+          patch: { pausedAt: at },
+          event: event('PAUSED', 'QUEUED', 'PAUSED', at),
+        }),
+      ]);
+
+      const winners = results.filter((row) => row !== null);
+      expect(winners).toHaveLength(1);
+
+      const stored = await tasks.findById('ws_1', task.id);
+      expect(stored?.explorationStatus).toBe(winners[0]?.explorationStatus);
+    });
+
+    it('orders history by sequence when events share a timestamp', async () => {
+      const at = 1_700_000_000_000;
+      const { task } = await createTask({ createdAt: at, updatedAt: at });
+
+      await tasks.transition('ws_1', task.id, {
+        from: ['QUEUED'],
+        to: 'INITIALIZING',
+        at,
+        event: event('ASSIGNED', 'QUEUED', 'INITIALIZING', at),
+      });
+      await tasks.transition('ws_1', task.id, {
+        from: ['INITIALIZING'],
+        to: 'RUNNING',
+        at,
+        event: event('STATUS_CHANGED', 'INITIALIZING', 'RUNNING', at),
+      });
+
+      const events = await tasks.listEvents('ws_1', task.id, 10);
+      expect(events.map((entry) => entry.type)).toEqual([
+        'STATUS_CHANGED',
+        'ASSIGNED',
+        'CREATED',
+      ]);
+      // A timestamp tie cannot reorder history: the sequence is authoritative.
+      expect(events.map((entry) => entry.sequence)).toEqual([3, 2, 1]);
+    });
+
+    it('fences lease reclamation on the exact token and expiry', async () => {
+      const t0 = 1_000_000;
+      const { task } = await createTask({ createdAt: t0, updatedAt: t0 });
+      const leaseId = 'lease_1';
+      const expiresAt = t0 + 60_000;
+
+      const assigned = await tasks.transition('ws_1', task.id, {
+        from: ['QUEUED'],
+        to: 'INITIALIZING',
+        at: t0,
+        patch: { leaseId, leaseExpiresAt: expiresAt, incrementAttempts: true },
+        event: event('ASSIGNED', 'QUEUED', 'INITIALIZING', t0),
+      });
+      expect(assigned?.attempts).toBe(1);
+      expect(assigned?.leaseExpiresAt).toBe(expiresAt);
+
+      // A stale token matches nothing.
+      expect(
+        await tasks.transition('ws_1', task.id, {
+          from: ['INITIALIZING'],
+          to: 'QUEUED',
+          at: expiresAt + 1,
+          expectLease: { leaseId: 'lease_other', expiresAt },
+          patch: { leaseId: null, leaseExpiresAt: null },
+          event: event('LEASE_EXPIRED', 'INITIALIZING', 'QUEUED', expiresAt + 1),
+        }),
+      ).toBeNull();
+
+      // A renewal moves the expiry forward.
+      const renewed = await tasks.renewLease('ws_1', task.id, leaseId, expiresAt + 60_000, {
+        type: 'LEASE_RENEWED',
+        fromStatus: null,
+        toStatus: null,
+        actorAgentId: null,
+        createdAt: t0 + 30_000,
+      });
+      expect(renewed?.leaseExpiresAt).toBe(expiresAt + 60_000);
+
+      // The original expiry is now stale even though the token still matches.
+      expect(
+        await tasks.transition('ws_1', task.id, {
+          from: ['INITIALIZING'],
+          to: 'QUEUED',
+          at: expiresAt + 60_001,
+          expectLease: { leaseId, expiresAt },
+          patch: { leaseId: null, leaseExpiresAt: null },
+          event: event('LEASE_EXPIRED', 'INITIALIZING', 'QUEUED', expiresAt + 60_001),
+        }),
+      ).toBeNull();
+
+      // The current expiry and token do reclaim.
+      const reclaimed = await tasks.transition('ws_1', task.id, {
+        from: ['INITIALIZING'],
+        to: 'QUEUED',
+        at: expiresAt + 60_001,
+        expectLease: { leaseId, expiresAt: expiresAt + 60_000 },
+        patch: { assignedAgentId: null, leaseId: null, leaseExpiresAt: null },
+        event: event('LEASE_EXPIRED', 'INITIALIZING', 'QUEUED', expiresAt + 60_001),
+      });
+      expect(reclaimed?.explorationStatus).toBe('QUEUED');
+      expect(reclaimed?.leaseId).toBeNull();
+      expect(reclaimed?.leaseExpiresAt).toBeNull();
+    });
+
+    it('paginates newest-first without gaps or duplicates', async () => {
+      const ids: string[] = [];
+      for (let index = 0; index < 5; index += 1) {
+        const { task } = await createTask({
+          createdAt: 1000 + index,
+          updatedAt: 1000 + index,
+          name: `Task ${index}`,
+        });
+        ids.push(task.id);
+      }
+
+      const seen: string[] = [];
+      let cursor: { createdAt: number; id: string } | null = null;
+      for (let page = 0; page < 5; page += 1) {
+        const result = await tasks.list({ workspaceId: 'ws_1', limit: 2, cursor });
+        seen.push(...result.tasks.map((entry) => entry.id));
+        cursor = result.nextCursor;
+        if (!cursor) break;
+      }
+
+      expect(seen).toEqual([...ids].reverse());
+      expect(new Set(seen).size).toBe(ids.length);
+    });
+
+    it('assigns distinct monotonic sequences to concurrent checkpoints', async () => {
+      const t0 = 2_000_000;
+      const { task } = await createTask({ createdAt: t0, updatedAt: t0 });
+      const leaseId = 'lease_ckpt';
+
+      await tasks.transition('ws_1', task.id, {
+        from: ['QUEUED'],
+        to: 'INITIALIZING',
+        at: t0,
+        patch: { leaseId, leaseExpiresAt: t0 + 60_000, incrementAttempts: true },
+        event: event('ASSIGNED', 'QUEUED', 'INITIALIZING', t0),
+      });
+      await tasks.transition('ws_1', task.id, {
+        from: ['INITIALIZING'],
+        to: 'RUNNING',
+        at: t0 + 1,
+        event: event('STATUS_CHANGED', 'INITIALIZING', 'RUNNING', t0 + 1),
+      });
+
+      const results = await Promise.all(
+        Array.from({ length: 5 }, (_, index) =>
+          tasks.appendCheckpoint({
+            id: `ckpt_${index}`,
+            workspaceId: 'ws_1',
+            taskId: task.id,
+            label: `frontier-${index}`,
+            state: { index },
+            at: t0 + 10 + index,
+            leaseId,
+            actorUserId: 'usr_1',
+          }),
+        ),
+      );
+
+      expect(results.filter((result) => result === null)).toHaveLength(0);
+
+      const sequences = results
+        .map((result) => result?.checkpoint.sequence ?? -1)
+        .sort((a, b) => a - b);
+      expect(sequences).toEqual([1, 2, 3, 4, 5]);
+
+      const stored = await tasks.listCheckpoints('ws_1', task.id, 10);
+      expect(stored.map((checkpoint) => checkpoint.sequence)).toEqual([5, 4, 3, 2, 1]);
+    });
+
+    it('rejects states and budgets the schema does not allow', async () => {
+      await expect(createTask({ explorationStatus: 'EXPLODING' as never })).rejects.toThrow();
+      await expect(createTask({ processingStatus: 'DONE' as never })).rejects.toThrow();
+      await expect(createTask({ maxAttempts: 0 })).rejects.toThrow();
+      await expect(createTask({ attempts: 5, maxAttempts: 3 })).rejects.toThrow();
+    });
+
+    it('never exposes a task across workspace boundaries', async () => {
+      await seedWorkspace('ws_2');
+      const { task } = await createTask();
+      const at = Date.now();
+
+      expect(await tasks.findById('ws_2', task.id)).toBeNull();
+      expect((await tasks.list({ workspaceId: 'ws_2', limit: 10 })).tasks).toHaveLength(0);
+
+      expect(
+        await tasks.transition('ws_2', task.id, {
+          from: ['QUEUED'],
+          to: 'CANCELLED',
+          at,
+          patch: { cancelledAt: at },
+          event: event('CANCELLED', 'QUEUED', 'CANCELLED', at),
+        }),
+      ).toBeNull();
+
+      expect((await tasks.findById('ws_1', task.id))?.explorationStatus).toBe('QUEUED');
+    });
+
+    it('cascades events and checkpoints when a task is deleted', async () => {
+      const { task } = await createTask();
+      const at = Date.now();
+
+      await tasks.transition('ws_1', task.id, {
+        from: ['QUEUED'],
+        to: 'PAUSED',
+        at,
+        patch: { pausedAt: at },
+        event: event('PAUSED', 'QUEUED', 'PAUSED', at),
+      });
+      const checkpoint = await tasks.appendCheckpoint({
+        id: 'ckpt_cascade',
+        workspaceId: 'ws_1',
+        taskId: task.id,
+        label: 'paused',
+        state: { frontier: [] },
+        at: at + 1,
+        actorUserId: 'usr_1',
+      });
+      expect(checkpoint).not.toBeNull();
+
+      await db.query('DELETE FROM exploration_tasks WHERE workspace_id = $1 AND id = $2', [
+        'ws_1',
+        task.id,
+      ]);
+
+      const events = await db.query<{ count: string }>(
+        'SELECT count(*)::text AS count FROM exploration_task_events WHERE task_id = $1',
+        [task.id],
+      );
+      const checkpoints = await db.query<{ count: string }>(
+        'SELECT count(*)::text AS count FROM exploration_task_checkpoints WHERE task_id = $1',
+        [task.id],
+      );
+      expect(Number(events.rows[0]?.count)).toBe(0);
+      expect(Number(checkpoints.rows[0]?.count)).toBe(0);
+    });
+
+    it('finds only active tasks whose lease has expired', async () => {
+      const t0 = 3_000_000;
+      const running = await createTask({ createdAt: t0, updatedAt: t0 });
+      const queued = await createTask({ createdAt: t0 + 1, updatedAt: t0 + 1 });
+
+      await tasks.transition('ws_1', running.task.id, {
+        from: ['QUEUED'],
+        to: 'INITIALIZING',
+        at: t0,
+        patch: { leaseId: 'lease_1', leaseExpiresAt: t0 + 1000, incrementAttempts: true },
+        event: event('ASSIGNED', 'QUEUED', 'INITIALIZING', t0),
+      });
+
+      expect(await tasks.findExpiredLeases(t0 + 999, 10)).toHaveLength(0);
+
+      const expired = await tasks.findExpiredLeases(t0 + 1000, 10);
+      expect(expired.map((entry) => entry.id)).toEqual([running.task.id]);
+      expect(expired[0]?.workspaceId).toBe('ws_1');
+      expect(expired.map((entry) => entry.id)).not.toContain(queued.task.id);
+    });
+
+    it('moves processing status without touching exploration', async () => {
+      const { task } = await createTask({ explorationStatus: 'COMPLETED' });
+      const t0 = Date.now();
+
+      const queued = await tasks.transitionProcessing('ws_1', task.id, {
+        from: ['NOT_STARTED'],
+        to: 'QUEUED',
+        at: t0,
+        event: event('PROCESSING_STATUS_CHANGED', null, null, t0, { to: 'QUEUED' }),
+      });
+      expect(queued?.processingStatus).toBe('QUEUED');
+      expect(queued?.explorationStatus).toBe('COMPLETED');
+
+      const failed = await tasks.transitionProcessing('ws_1', task.id, {
+        from: ['QUEUED'],
+        to: 'FAILED',
+        at: t0 + 1,
+        event: event('PROCESSING_STATUS_CHANGED', null, null, t0 + 1, { to: 'FAILED' }),
+      });
+      expect(failed?.processingStatus).toBe('FAILED');
+
+      const retried = await tasks.transitionProcessing('ws_1', task.id, {
+        from: ['FAILED'],
+        to: 'QUEUED',
+        at: t0 + 2,
+        event: event('PROCESSING_STATUS_CHANGED', null, null, t0 + 2, { to: 'QUEUED' }),
+      });
+      expect(retried?.processingStatus).toBe('QUEUED');
+      // The whole point of the split: retrying the pipeline never re-queues
+      // the exploration.
+      expect(retried?.explorationStatus).toBe('COMPLETED');
+
+      expect(
+        await tasks.transitionProcessing('ws_1', task.id, {
+          from: ['NOT_STARTED'],
+          to: 'QUEUED',
+          at: t0 + 3,
+          event: event('PROCESSING_STATUS_CHANGED', null, null, t0 + 3, { to: 'QUEUED' }),
+        }),
+      ).toBeNull();
+    });
+
+    it('persists job type, acknowledgement, progress, and pending dispatch for another replica', async () => {
+      const t0 = 2_000_000;
+      const agent = await agents.create(makeAgent());
+      const { task } = await createTask({
+        jobType: 'TEST',
+        startUrl: 'https://test-job.luxray.invalid/',
+        createdAt: t0,
+        updatedAt: t0,
+      });
+      const leaseId = 'lease_m3';
+      const expiresAt = t0 + 60_000;
+
+      const assigned = await tasks.transition('ws_1', task.id, {
+        from: ['QUEUED'],
+        to: 'INITIALIZING',
+        at: t0,
+        patch: {
+          assignedAgentId: agent.id,
+          leaseId,
+          leaseExpiresAt: expiresAt,
+          acknowledgedAt: null,
+          progress: null,
+          incrementAttempts: true,
+          startedAt: t0,
+        },
+        event: event('ASSIGNED', 'QUEUED', 'INITIALIZING', t0, { agentId: agent.id }),
+      });
+
+      expect(assigned?.jobType).toBe('TEST');
+      expect(assigned?.acknowledgedAt).toBeNull();
+      expect(assigned?.progress).toBeNull();
+
+      const pending = await tasks.findPendingAssignments(agent.id, t0 + 1, 10);
+      expect(pending.map((entry) => entry.id)).toEqual([task.id]);
+
+      // A stale token cannot acknowledge or write progress.
+      expect(
+        await tasks.acknowledgeLease('ws_1', task.id, 'lease_other', t0 + 2, {
+          type: 'ACKNOWLEDGED',
+          fromStatus: 'INITIALIZING',
+          toStatus: 'RUNNING',
+          createdAt: t0 + 2,
+        }),
+      ).toBeNull();
+
+      const acknowledged = await tasks.acknowledgeLease('ws_1', task.id, leaseId, t0 + 2, {
+        type: 'ACKNOWLEDGED',
+        fromStatus: 'INITIALIZING',
+        toStatus: 'RUNNING',
+        createdAt: t0 + 2,
+      });
+      expect(acknowledged?.explorationStatus).toBe('RUNNING');
+      expect(acknowledged?.acknowledgedAt).toBe(t0 + 2);
+
+      // Acknowledged work is no longer replayed on reconnect.
+      expect(await tasks.findPendingAssignments(agent.id, t0 + 3, 10)).toHaveLength(0);
+
+      const progress = { percent: 55, message: 'halfway', updatedAt: t0 + 5 };
+      const progressed = await tasks.updateProgress(
+        'ws_1',
+        task.id,
+        leaseId,
+        progress,
+        expiresAt + 30_000,
+        {
+          type: 'PROGRESS_REPORTED',
+          fromStatus: null,
+          toStatus: null,
+          createdAt: t0 + 5,
+        },
+      );
+      expect(progressed?.progress).toEqual(progress);
+      expect(progressed?.leaseExpiresAt).toBe(expiresAt + 30_000);
+
+      const otherDb = new DatabaseService(testConfig({ databaseUrl }));
+      try {
+        const other = new PostgresTaskRepository(otherDb);
+        const loaded = await other.findById('ws_1', task.id);
+        expect(loaded?.jobType).toBe('TEST');
+        expect(loaded?.acknowledgedAt).toBe(t0 + 2);
+        expect(loaded?.progress).toEqual(progress);
+      } finally {
+        await otherDb.onModuleDestroy();
+      }
     });
   });
 });

@@ -69,6 +69,146 @@ export const MIGRATIONS: readonly Migration[] = [
       CREATE INDEX agents_workspace_idx ON agents (workspace_id);
     `,
   },
+  {
+    id: '002_exploration_tasks',
+    sql: `
+      CREATE TABLE exploration_tasks (
+        id                    text    PRIMARY KEY,
+        workspace_id          text    NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        created_by_user_id    text    NOT NULL REFERENCES users(id),
+        name                  text    NOT NULL,
+        start_url             text    NOT NULL,
+        scope                 jsonb   NOT NULL DEFAULT '{}'::jsonb,
+        exploration_status    text    NOT NULL,
+        processing_status     text    NOT NULL DEFAULT 'NOT_STARTED',
+        assigned_agent_id     text    REFERENCES agents(id) ON DELETE SET NULL,
+        lease_id              text,
+        lease_expires_at      bigint,
+        attempts              integer NOT NULL DEFAULT 0,
+        max_attempts          integer NOT NULL DEFAULT 3,
+        last_error            text,
+        idempotency_key       text,
+        request_fingerprint   text,
+        created_at            bigint  NOT NULL,
+        updated_at            bigint  NOT NULL,
+        started_at            bigint,
+        completed_at          bigint,
+        paused_at             bigint,
+        cancelled_at          bigint,
+        last_checkpoint_at    bigint,
+        CONSTRAINT exploration_tasks_status_chk
+          CHECK (exploration_status IN (
+            'QUEUED', 'INITIALIZING', 'RUNNING', 'WAITING_FOR_AUTHENTICATION',
+            'PAUSED', 'COMPLETED', 'FAILED', 'CANCELLED'
+          )),
+        CONSTRAINT exploration_tasks_processing_status_chk
+          CHECK (processing_status IN (
+            'NOT_STARTED', 'QUEUED', 'PROCESSING', 'COMPLETED', 'FAILED'
+          )),
+        CONSTRAINT exploration_tasks_attempts_chk
+          CHECK (attempts >= 0 AND attempts <= max_attempts AND max_attempts BETWEEN 1 AND 10),
+        CONSTRAINT exploration_tasks_name_chk
+          CHECK (char_length(name) BETWEEN 0 AND 120),
+        CONSTRAINT exploration_tasks_start_url_chk
+          CHECK (char_length(start_url) BETWEEN 1 AND 2048),
+        CONSTRAINT exploration_tasks_idempotency_key_chk
+          CHECK (idempotency_key IS NULL OR char_length(idempotency_key) BETWEEN 1 AND 200),
+        CONSTRAINT exploration_tasks_lease_pair_chk
+          CHECK ((lease_id IS NULL) = (lease_expires_at IS NULL))
+      );
+
+      -- Idempotency is scoped to the workspace: two tenants may pick the same
+      -- key, but a tenant cannot create two tasks from one key.
+      CREATE UNIQUE INDEX exploration_tasks_idempotency_uidx
+        ON exploration_tasks (workspace_id, idempotency_key)
+        WHERE idempotency_key IS NOT NULL;
+
+      CREATE INDEX exploration_tasks_workspace_created_idx
+        ON exploration_tasks (workspace_id, created_at DESC, id DESC);
+      CREATE INDEX exploration_tasks_workspace_status_idx
+        ON exploration_tasks (workspace_id, exploration_status);
+      CREATE INDEX exploration_tasks_lease_expiry_idx
+        ON exploration_tasks (lease_expires_at)
+        WHERE lease_expires_at IS NOT NULL;
+      CREATE INDEX exploration_tasks_assigned_agent_idx
+        ON exploration_tasks (assigned_agent_id)
+        WHERE assigned_agent_id IS NOT NULL;
+
+      CREATE TABLE exploration_task_events (
+        id             text    PRIMARY KEY,
+        task_id        text    NOT NULL REFERENCES exploration_tasks(id) ON DELETE CASCADE,
+        sequence       integer NOT NULL,
+        type           text    NOT NULL,
+        from_status    text,
+        to_status      text,
+        actor_user_id  text,
+        actor_agent_id text,
+        metadata       jsonb,
+        created_at     bigint  NOT NULL,
+        CONSTRAINT exploration_task_events_sequence_chk CHECK (sequence >= 1),
+        CONSTRAINT exploration_task_events_task_sequence_uidx UNIQUE (task_id, sequence),
+        CONSTRAINT exploration_task_events_type_chk
+          CHECK (type IN (
+            'CREATED', 'STATUS_CHANGED', 'ASSIGNED', 'LEASE_RENEWED', 'LEASE_EXPIRED',
+            'CANCELLED', 'PAUSED', 'RESUMED', 'RETRY_SCHEDULED',
+            'CHECKPOINT_RECORDED', 'PROCESSING_STATUS_CHANGED'
+          ))
+      );
+      -- History is ordered by sequence, never by timestamp: two events in the
+      -- same millisecond must still have a stable, meaningful order.
+      CREATE INDEX exploration_task_events_task_idx
+        ON exploration_task_events (task_id, sequence DESC);
+
+      CREATE TABLE exploration_task_checkpoints (
+        id         text    PRIMARY KEY,
+        task_id    text    NOT NULL REFERENCES exploration_tasks(id) ON DELETE CASCADE,
+        sequence   integer NOT NULL,
+        label      text    NOT NULL,
+        state      jsonb   NOT NULL,
+        created_at bigint  NOT NULL,
+        CONSTRAINT exploration_task_checkpoints_sequence_chk CHECK (sequence >= 1),
+        CONSTRAINT exploration_task_checkpoints_label_chk
+          CHECK (char_length(label) BETWEEN 1 AND 120),
+        CONSTRAINT exploration_task_checkpoints_task_sequence_uidx UNIQUE (task_id, sequence)
+      );
+      CREATE INDEX exploration_task_checkpoints_task_idx
+        ON exploration_task_checkpoints (task_id, created_at DESC);
+    `,
+  },
+  {
+    id: '003_agent_task_dispatch',
+    sql: `
+      ALTER TABLE exploration_tasks
+        ADD COLUMN job_type        text  NOT NULL DEFAULT 'EXPLORATION',
+        ADD COLUMN acknowledged_at bigint,
+        ADD COLUMN progress        jsonb;
+
+      ALTER TABLE exploration_tasks
+        ADD CONSTRAINT exploration_tasks_job_type_chk
+          CHECK (job_type IN ('TEST', 'EXPLORATION'));
+
+      -- An acknowledgement only makes sense while a lease exists.
+      ALTER TABLE exploration_tasks
+        ADD CONSTRAINT exploration_tasks_ack_lease_chk
+          CHECK (acknowledged_at IS NULL OR lease_id IS NOT NULL);
+
+      -- Pending offers are found by agent + lease without an acknowledgement.
+      CREATE INDEX exploration_tasks_pending_dispatch_idx
+        ON exploration_tasks (assigned_agent_id, lease_expires_at)
+        WHERE acknowledged_at IS NULL AND lease_id IS NOT NULL;
+
+      ALTER TABLE exploration_task_events
+        DROP CONSTRAINT exploration_task_events_type_chk;
+
+      ALTER TABLE exploration_task_events
+        ADD CONSTRAINT exploration_task_events_type_chk
+          CHECK (type IN (
+            'CREATED', 'STATUS_CHANGED', 'ASSIGNED', 'ACKNOWLEDGED', 'PROGRESS_REPORTED',
+            'LEASE_RENEWED', 'LEASE_EXPIRED', 'CANCELLED', 'PAUSED', 'RESUMED',
+            'RETRY_SCHEDULED', 'CHECKPOINT_RECORDED', 'PROCESSING_STATUS_CHANGED'
+          ));
+    `,
+  },
 ];
 
 export interface AgentRow {
@@ -135,4 +275,55 @@ export function toMembershipRecord(row: MembershipRow): MembershipRecord {
     role: row.role,
     createdAt: Number(row.created_at),
   };
+}
+
+export interface ExplorationTaskRow {
+  readonly id: string;
+  readonly workspace_id: string;
+  readonly created_by_user_id: string;
+  readonly name: string;
+  readonly start_url: string;
+  readonly job_type: string;
+  readonly scope: Record<string, unknown> | null;
+  readonly exploration_status: string;
+  readonly processing_status: string;
+  readonly assigned_agent_id: string | null;
+  readonly lease_id: string | null;
+  readonly lease_expires_at: string | number | null;
+  readonly acknowledged_at: string | number | null;
+  readonly progress: Record<string, unknown> | null;
+  readonly attempts: number;
+  readonly max_attempts: number;
+  readonly last_error: string | null;
+  readonly idempotency_key: string | null;
+  readonly request_fingerprint: string | null;
+  readonly created_at: string | number;
+  readonly updated_at: string | number;
+  readonly started_at: string | number | null;
+  readonly completed_at: string | number | null;
+  readonly paused_at: string | number | null;
+  readonly cancelled_at: string | number | null;
+  readonly last_checkpoint_at: string | number | null;
+}
+
+export interface ExplorationTaskEventRow {
+  readonly id: string;
+  readonly task_id: string;
+  readonly sequence: number;
+  readonly type: string;
+  readonly from_status: string | null;
+  readonly to_status: string | null;
+  readonly actor_user_id: string | null;
+  readonly actor_agent_id: string | null;
+  readonly metadata: Record<string, unknown> | null;
+  readonly created_at: string | number;
+}
+
+export interface ExplorationTaskCheckpointRow {
+  readonly id: string;
+  readonly task_id: string;
+  readonly sequence: number;
+  readonly label: string;
+  readonly state: Record<string, unknown>;
+  readonly created_at: string | number;
 }

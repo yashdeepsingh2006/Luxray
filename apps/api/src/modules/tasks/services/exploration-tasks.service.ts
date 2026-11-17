@@ -1,0 +1,1366 @@
+import {
+  BadRequestException,
+  ConflictException,
+  Inject,
+  Injectable,
+  Logger,
+  NotFoundException,
+  OnModuleDestroy,
+  OnModuleInit,
+} from '@nestjs/common';
+import * as crypto from 'node:crypto';
+import type {
+  ExplorationJobType,
+  ExplorationTask,
+  ExplorationTaskCheckpoint,
+  ExplorationTaskEvent,
+  ExplorationTaskProgress,
+  ExplorationTaskScope,
+  ExplorationTaskStatus,
+  ListExplorationTasksResponse,
+  ReportableExplorationTaskStatus,
+  TaskProcessingStatus,
+} from '@luxray/shared';
+import { CONFIG, type AppConfig } from '../../../config/app-config';
+import { AGENT_REPOSITORY, type AgentRepository } from '../../agents/domain/agent.repository';
+import { ExplorationTaskEntity } from '../domain/exploration-task.entity';
+import type { TaskCursor } from '../domain/task.repository';
+import { TASK_REPOSITORY, type ExplorationTaskRepository } from '../domain/task.repository';
+import {
+  canTransitionExploration,
+  canTransitionProcessing,
+  isExplorationTaskStatus,
+  isTaskProcessingStatus,
+  REPORTABLE_EXPLORATION_STATUSES,
+} from '../domain/task-status';
+
+const MAX_NAME_LENGTH = 120;
+const MAX_URL_LENGTH = 2048;
+const MAX_IDEMPOTENCY_KEY_LENGTH = 200;
+const MAX_SCOPE_BYTES = 16 * 1024;
+const MAX_CHECKPOINT_BYTES = 256 * 1024;
+const MAX_PROGRESS_MESSAGE_LENGTH = 500;
+const MAX_ALLOWED_DOMAINS = 20;
+const MAX_LIST_LIMIT = 100;
+const DEFAULT_LIST_LIMIT = 20;
+const DEFAULT_MAX_ATTEMPTS = 3;
+const MAX_ATTEMPTS_LIMIT = 10;
+const MAX_SWEEP_BATCH = 50;
+const EVENT_PAGE_SIZE = 100;
+const DETAIL_EVENT_LIMIT = 50;
+const DEFAULT_TEST_START_URL = 'https://test-job.luxray.invalid/';
+
+const SCOPE_KEYS = ['allowedDomains', 'maxDepth', 'maxPages', 'includeSubdomains'] as const;
+
+const DOMAIN_PATTERN =
+  /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+export interface CreateTaskOptions {
+  readonly startUrl?: string;
+  readonly jobType?: ExplorationJobType;
+  readonly name?: string;
+  readonly scope?: ExplorationTaskScope;
+  readonly maxAttempts?: number;
+  readonly idempotencyKey?: string | null;
+}
+
+export type TaskAssignmentListener = (task: ExplorationTask) => void;
+
+/**
+ * Control-plane change the gateway must push to a live agent. The lease is
+ * captured before the transition clears it, so the agent can be told exactly
+ * which execution was stopped.
+ */
+export interface TaskControlEvent {
+  readonly type: 'CANCELLED' | 'PAUSED';
+  readonly agentId: string;
+  readonly taskId: string;
+  readonly leaseId: string | null;
+  readonly reason: string;
+}
+
+export type TaskControlListener = (event: TaskControlEvent) => void;
+
+@Injectable()
+export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(ExplorationTasksService.name);
+  private sweepTimer: NodeJS.Timeout | null = null;
+  private readonly assignmentListeners = new Set<TaskAssignmentListener>();
+  private readonly controlListeners = new Set<TaskControlListener>();
+
+  constructor(
+    @Inject(TASK_REPOSITORY) private readonly repository: ExplorationTaskRepository,
+    @Inject(AGENT_REPOSITORY) private readonly agents: AgentRepository,
+    @Inject(CONFIG) private readonly config: AppConfig,
+  ) {}
+
+  /** Fires when a task receives a lease, so a connected agent can be offered it. */
+  public onAssignment(listener: TaskAssignmentListener): () => void {
+    this.assignmentListeners.add(listener);
+    return () => {
+      this.assignmentListeners.delete(listener);
+    };
+  }
+
+  /** Fires when an operator cancels or pauses work an agent may still run. */
+  public onControl(listener: TaskControlListener): () => void {
+    this.controlListeners.add(listener);
+    return () => {
+      this.controlListeners.delete(listener);
+    };
+  }
+
+  public async onModuleInit(): Promise<void> {
+    // Leases issued by a previous process cannot be honoured: that process is
+    // gone. Reclaim them before accepting new work.
+    const reclaimed = await this.sweepExpiredLeases();
+    if (reclaimed > 0) {
+      this.logger.warn(`Reclaimed ${reclaimed} expired task lease(s) at startup.`);
+    }
+
+    const ttlMs = this.config.taskLeaseTtlSeconds * 1000;
+    const intervalMs = Math.max(5_000, Math.min(60_000, Math.floor(ttlMs / 4)));
+    this.sweepTimer = setInterval(() => {
+      void this.sweepExpiredLeases().catch((error: unknown) => {
+        this.logger.error(`Lease sweep failed: ${(error as Error).message}`);
+      });
+    }, intervalMs);
+    this.sweepTimer.unref?.();
+  }
+
+  public onModuleDestroy(): void {
+    if (this.sweepTimer) {
+      clearInterval(this.sweepTimer);
+      this.sweepTimer = null;
+    }
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Creation and reads                                                       */
+  /* ---------------------------------------------------------------------- */
+
+  public async createTask(
+    workspaceId: string,
+    userId: string,
+    options: CreateTaskOptions,
+  ): Promise<ExplorationTask> {
+    const jobType = this.normalizeJobType(options.jobType);
+    const startUrl = this.normalizeStartUrl(options.startUrl, jobType);
+    const name = this.normalizeName(options.name, startUrl);
+    const scope = this.normalizeScope(options.scope, startUrl);
+    const maxAttempts = this.normalizeMaxAttempts(options.maxAttempts);
+    const idempotencyKey = this.normalizeIdempotencyKey(options.idempotencyKey);
+    const fingerprint = fingerprintOf({ startUrl, jobType, name, scope, maxAttempts });
+
+    if (idempotencyKey !== null) {
+      const existing = await this.repository.findByIdempotencyKey(workspaceId, idempotencyKey);
+      if (existing) {
+        this.assertSameRequest(existing, fingerprint);
+        return existing.toDto();
+      }
+    }
+
+    const now = Date.now();
+    const task = new ExplorationTaskEntity({
+      id: `task_${crypto.randomUUID()}`,
+      workspaceId,
+      createdByUserId: userId,
+      name,
+      startUrl,
+      jobType,
+      scope,
+      explorationStatus: 'QUEUED',
+      processingStatus: 'NOT_STARTED',
+      attempts: 0,
+      maxAttempts,
+      idempotencyKey,
+      requestFingerprint: fingerprint,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    const { task: stored, replayed } = await this.repository.create({
+      task,
+      event: {
+        type: 'CREATED',
+        fromStatus: null,
+        toStatus: 'QUEUED',
+        actorUserId: userId,
+        metadata: { startUrl, maxAttempts },
+        createdAt: now,
+      },
+    });
+
+    if (replayed) {
+      // Another request won the insert between the lookup and the write.
+      this.assertSameRequest(stored, fingerprint);
+    }
+
+    return stored.toDto();
+  }
+
+  public async listTasks(
+    workspaceId: string,
+    query: {
+      readonly status?: string;
+      readonly agentId?: string;
+      readonly limit?: number;
+      readonly cursor?: string | null;
+    },
+  ): Promise<ListExplorationTasksResponse> {
+    const status = this.parseStatusFilter(query.status);
+    const agentId = this.parseAgentFilter(query.agentId);
+    const limit = this.parseLimit(query.limit);
+    const cursor = query.cursor ? decodeCursor(query.cursor) : null;
+
+    const page = await this.repository.list({
+      workspaceId,
+      status: status ?? undefined,
+      agentId: agentId ?? undefined,
+      limit,
+      cursor,
+    });
+
+    return {
+      tasks: page.tasks.map((task) => task.toDto()),
+      nextCursor: page.nextCursor ? encodeCursor(page.nextCursor) : null,
+    };
+  }
+
+  public async getTaskDetail(
+    workspaceId: string,
+    taskId: string,
+  ): Promise<{ task: ExplorationTask; events: readonly ExplorationTaskEvent[] }> {
+    const task = await this.requireTask(workspaceId, taskId);
+    const events = await this.repository.listEvents(workspaceId, taskId, DETAIL_EVENT_LIMIT);
+    return { task: task.toDto(), events };
+  }
+
+  public async listTaskEvents(
+    workspaceId: string,
+    taskId: string,
+  ): Promise<readonly ExplorationTaskEvent[]> {
+    await this.requireTask(workspaceId, taskId);
+    return this.repository.listEvents(workspaceId, taskId, EVENT_PAGE_SIZE);
+  }
+
+  public async listTaskCheckpoints(
+    workspaceId: string,
+    taskId: string,
+  ): Promise<readonly ExplorationTaskCheckpoint[]> {
+    await this.requireTask(workspaceId, taskId);
+    return this.repository.listCheckpoints(workspaceId, taskId, EVENT_PAGE_SIZE);
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Lifecycle actions                                                        */
+  /* ---------------------------------------------------------------------- */
+
+  public async cancelTask(
+    workspaceId: string,
+    userId: string,
+    taskId: string,
+  ): Promise<ExplorationTask> {
+    const task = await this.requireTask(workspaceId, taskId);
+    if (task.explorationStatus === 'CANCELLED') return task.toDto();
+    this.assertTransition(task, 'CANCELLED');
+
+    const now = Date.now();
+    const fencedAgentId = task.assignedAgentId;
+    const fencedLeaseId = task.leaseId;
+    const updated = await this.repository.transition(workspaceId, taskId, {
+      from: [task.explorationStatus],
+      to: 'CANCELLED',
+      at: now,
+      patch: {
+        cancelledAt: now,
+        assignedAgentId: null,
+        leaseId: null,
+        leaseExpiresAt: null,
+        acknowledgedAt: null,
+      },
+      event: {
+        type: 'CANCELLED',
+        fromStatus: task.explorationStatus,
+        toStatus: 'CANCELLED',
+        actorUserId: userId,
+        metadata: fencedAgentId ? { fencedAgentId } : undefined,
+        createdAt: now,
+      },
+    });
+
+    if (updated) {
+      if (fencedAgentId) {
+        this.emitControl({
+          type: 'CANCELLED',
+          agentId: fencedAgentId,
+          taskId,
+          leaseId: fencedLeaseId,
+          reason: 'Task was cancelled by a workspace operator.',
+        });
+      }
+      return updated.toDto();
+    }
+
+    const current = await this.requireTask(workspaceId, taskId);
+    if (current.explorationStatus === 'CANCELLED') return current.toDto();
+    throw new ConflictException(
+      `Task changed to ${current.explorationStatus} before cancellation could be applied.`,
+    );
+  }
+
+  public async pauseTask(
+    workspaceId: string,
+    userId: string,
+    taskId: string,
+  ): Promise<ExplorationTask> {
+    const task = await this.requireTask(workspaceId, taskId);
+    if (task.explorationStatus === 'PAUSED') return task.toDto();
+    this.assertTransition(task, 'PAUSED');
+
+    const now = Date.now();
+    const fencedAgentId = task.assignedAgentId;
+    const fencedLeaseId = task.leaseId;
+    const updated = await this.repository.transition(workspaceId, taskId, {
+      from: [task.explorationStatus],
+      to: 'PAUSED',
+      at: now,
+      // Releasing the lease is the point of pausing: a running agent that
+      // keeps sending renewals or checkpoints is fenced out immediately.
+      patch: {
+        pausedAt: now,
+        leaseId: null,
+        leaseExpiresAt: null,
+        acknowledgedAt: null,
+      },
+      event: {
+        type: 'PAUSED',
+        fromStatus: task.explorationStatus,
+        toStatus: 'PAUSED',
+        actorUserId: userId,
+        metadata: fencedAgentId ? { fencedAgentId } : undefined,
+        createdAt: now,
+      },
+    });
+
+    if (updated) {
+      if (fencedAgentId) {
+        this.emitControl({
+          type: 'PAUSED',
+          agentId: fencedAgentId,
+          taskId,
+          leaseId: fencedLeaseId,
+          reason: 'Task was paused by a workspace operator.',
+        });
+      }
+      return updated.toDto();
+    }
+    return this.resolveConcurrentTransition(workspaceId, taskId, 'pause', 'PAUSED');
+  }
+
+  public async resumeTask(
+    workspaceId: string,
+    userId: string,
+    taskId: string,
+  ): Promise<ExplorationTask> {
+    const task = await this.requireTask(workspaceId, taskId);
+    if (task.explorationStatus === 'QUEUED') return task.toDto();
+    if (task.explorationStatus !== 'PAUSED') {
+      throw new ConflictException(
+        `Only a paused task can be resumed (current status: ${task.explorationStatus}).`,
+      );
+    }
+
+    const now = Date.now();
+    const updated = await this.repository.transition(workspaceId, taskId, {
+      from: ['PAUSED'],
+      to: 'QUEUED',
+      at: now,
+      patch: {
+        pausedAt: null,
+        assignedAgentId: null,
+        leaseId: null,
+        leaseExpiresAt: null,
+        acknowledgedAt: null,
+        progress: null,
+        lastError: null,
+      },
+      event: {
+        type: 'RESUMED',
+        fromStatus: 'PAUSED',
+        toStatus: 'QUEUED',
+        actorUserId: userId,
+        createdAt: now,
+      },
+    });
+
+    if (updated) return updated.toDto();
+    return this.resolveConcurrentTransition(workspaceId, taskId, 'resume', 'QUEUED');
+  }
+
+  public async retryTask(
+    workspaceId: string,
+    userId: string,
+    taskId: string,
+  ): Promise<ExplorationTask> {
+    const task = await this.requireTask(workspaceId, taskId);
+    if (task.explorationStatus === 'QUEUED') return task.toDto();
+    if (task.explorationStatus !== 'FAILED') {
+      throw new ConflictException(
+        `Only a failed task can be retried (current status: ${task.explorationStatus}).`,
+      );
+    }
+    if (task.attempts >= task.maxAttempts) {
+      throw new ConflictException(
+        `Retry budget exhausted (${task.attempts}/${task.maxAttempts} attempts used). Create a new task instead.`,
+      );
+    }
+
+    const now = Date.now();
+    const updated = await this.repository.transition(workspaceId, taskId, {
+      from: ['FAILED'],
+      to: 'QUEUED',
+      at: now,
+      patch: {
+        lastError: null,
+        assignedAgentId: null,
+        leaseId: null,
+        leaseExpiresAt: null,
+        acknowledgedAt: null,
+        progress: null,
+      },
+      event: {
+        type: 'RETRY_SCHEDULED',
+        fromStatus: 'FAILED',
+        toStatus: 'QUEUED',
+        actorUserId: userId,
+        metadata: { attempts: task.attempts, maxAttempts: task.maxAttempts },
+        createdAt: now,
+      },
+    });
+
+    if (updated) return updated.toDto();
+    return this.resolveConcurrentTransition(workspaceId, taskId, 'retry', 'QUEUED');
+  }
+
+  /**
+   * Issues a lease and hands the queued task to an agent.
+   *
+   * The agent does not need to be connected yet: assignment is a durable
+   * scheduling decision, and an agent that never picks the job up simply lets
+   * the lease expire back into the queue. Requiring a live socket here would
+   * make assignment impossible to replay after an API restart.
+   */
+  public async assignTask(
+    workspaceId: string,
+    userId: string,
+    taskId: string,
+    agentId: string,
+  ): Promise<ExplorationTask> {
+    const agentKey = typeof agentId === 'string' ? agentId.trim() : '';
+    if (!agentKey) {
+      throw new BadRequestException('agentId is required.');
+    }
+
+    const task = await this.requireTask(workspaceId, taskId);
+    if (task.explorationStatus !== 'QUEUED') {
+      throw new ConflictException(
+        `Only a queued task can be assigned (current status: ${task.explorationStatus}).`,
+      );
+    }
+    if (task.attempts >= task.maxAttempts) {
+      throw new ConflictException(
+        `Retry budget exhausted (${task.attempts}/${task.maxAttempts} attempts used).`,
+      );
+    }
+
+    const agent = await this.agents.findByWorkspaceAndId(workspaceId, agentKey);
+    if (!agent) {
+      throw new NotFoundException(`Agent ${agentKey} not found in workspace ${workspaceId}.`);
+    }
+    if (agent.status === 'REVOKED') {
+      throw new ConflictException('Cannot assign work to a revoked agent.');
+    }
+
+    const now = Date.now();
+    const leaseId = `lease_${crypto.randomUUID()}`;
+    const leaseExpiresAt = now + this.config.taskLeaseTtlSeconds * 1000;
+
+    const updated = await this.repository.transition(workspaceId, taskId, {
+      from: ['QUEUED'],
+      to: 'INITIALIZING',
+      at: now,
+      patch: {
+        assignedAgentId: agent.id,
+        leaseId,
+        leaseExpiresAt,
+        acknowledgedAt: null,
+        progress: null,
+        incrementAttempts: true,
+        startedAt: task.startedAt ?? now,
+        lastError: null,
+      },
+      event: {
+        type: 'ASSIGNED',
+        fromStatus: 'QUEUED',
+        toStatus: 'INITIALIZING',
+        actorUserId: userId,
+        metadata: {
+          agentId: agent.id,
+          leaseExpiresAt,
+          attempt: task.attempts + 1,
+        },
+        createdAt: now,
+      },
+    });
+
+    if (!updated) {
+      throw new ConflictException('Task was assigned or changed by another request.');
+    }
+
+    const dto = updated.toDto();
+    this.emitAssignment(dto);
+    return dto;
+  }
+
+  public async renewTaskLease(
+    workspaceId: string,
+    taskId: string,
+    leaseId: string,
+  ): Promise<ExplorationTask> {
+    const token = typeof leaseId === 'string' ? leaseId.trim() : '';
+    if (!token) {
+      throw new BadRequestException('leaseId is required.');
+    }
+
+    const task = await this.requireTask(workspaceId, taskId);
+    if (task.leaseId === null) {
+      throw new ConflictException('Task does not hold a lease.');
+    }
+    if (task.leaseId !== token) {
+      throw new ConflictException('Lease token is no longer current.');
+    }
+
+    const now = Date.now();
+    if (task.isLeaseExpired(now)) {
+      throw new ConflictException('Lease has expired; the task must be reassigned.');
+    }
+
+    const leaseExpiresAt = now + this.config.taskLeaseTtlSeconds * 1000;
+    const updated = await this.repository.renewLease(workspaceId, taskId, token, leaseExpiresAt, {
+      type: 'LEASE_RENEWED',
+      fromStatus: null,
+      toStatus: null,
+      actorAgentId: task.assignedAgentId,
+      metadata: { expiresAt: leaseExpiresAt },
+      createdAt: now,
+    });
+
+    if (!updated) {
+      throw new ConflictException('Lease can no longer be renewed for this task state.');
+    }
+
+    return updated.toDto();
+  }
+
+  /**
+   * Execution progress reported by the agent holding the lease. Control-plane
+   * targets (pause/cancel/requeue) are intentionally not accepted here: they
+   * have dedicated, audited actions.
+   */
+  public async reportStatus(
+    workspaceId: string,
+    userId: string | null,
+    taskId: string,
+    report: {
+      readonly status: ReportableExplorationTaskStatus;
+      readonly error?: string;
+      readonly leaseId?: string | null;
+    },
+  ): Promise<ExplorationTask> {
+    if (!(REPORTABLE_EXPLORATION_STATUSES as readonly string[]).includes(report.status)) {
+      throw new BadRequestException(
+        `Executions may only report ${REPORTABLE_EXPLORATION_STATUSES.join(', ')}.`,
+      );
+    }
+
+    const task = await this.requireTask(workspaceId, taskId);
+
+    if (task.leaseId !== null && task.leaseId !== (report.leaseId?.trim() || null)) {
+      throw new ConflictException(
+        'Status rejected: the supplied lease token is not the current one.',
+      );
+    }
+
+    if (task.explorationStatus === report.status) return task.toDto();
+    this.assertTransition(task, report.status);
+
+    const error = this.normalizeFailureReason(report.error);
+    if (report.status === 'FAILED' && error === null) {
+      throw new BadRequestException('error is required when reporting FAILED.');
+    }
+
+    const now = Date.now();
+    const terminal = report.status === 'COMPLETED' || report.status === 'FAILED';
+
+    const updated = await this.repository.transition(workspaceId, taskId, {
+      from: [task.explorationStatus],
+      to: report.status,
+      at: now,
+      patch: {
+        lastError: report.status === 'FAILED' ? error : null,
+        completedAt: report.status === 'COMPLETED' ? now : null,
+        leaseId: terminal ? null : undefined,
+        leaseExpiresAt: terminal ? null : undefined,
+        acknowledgedAt: terminal ? null : undefined,
+        progress:
+          report.status === 'COMPLETED'
+            ? { percent: 100, message: 'Completed', updatedAt: now }
+            : undefined,
+      },
+      event: {
+        type: 'STATUS_CHANGED',
+        fromStatus: task.explorationStatus,
+        toStatus: report.status,
+        actorUserId: userId,
+        // Only attribute execution reports to the agent. An operator acting
+        // through HTTP is identified by their user id and must not be recorded
+        // as the agent that was assigned the task.
+        actorAgentId: userId === null ? task.assignedAgentId : null,
+        metadata: error ? { error } : undefined,
+        createdAt: now,
+      },
+    });
+
+    if (updated) return updated.toDto();
+
+    const current = await this.requireTask(workspaceId, taskId);
+    if (current.explorationStatus === report.status) return current.toDto();
+    throw new ConflictException(
+      `Task changed to ${current.explorationStatus} before the status report applied.`,
+    );
+  }
+
+  public async recordCheckpoint(
+    workspaceId: string,
+    userId: string | null,
+    taskId: string,
+    checkpoint: {
+      readonly label: string;
+      readonly state: Record<string, unknown>;
+      readonly leaseId?: string | null;
+      readonly actorAgentId?: string | null;
+    },
+  ): Promise<ExplorationTaskCheckpoint> {
+    const task = await this.requireTask(workspaceId, taskId);
+
+    const label = typeof checkpoint.label === 'string' ? checkpoint.label.trim() : '';
+    if (label.length < 1 || label.length > MAX_NAME_LENGTH) {
+      throw new BadRequestException(`label must be between 1 and ${MAX_NAME_LENGTH} characters.`);
+    }
+
+    const state = checkpoint.state;
+    if (typeof state !== 'object' || state === null || Array.isArray(state)) {
+      throw new BadRequestException('state must be a JSON object.');
+    }
+    const serialized = JSON.stringify(state);
+    if (Buffer.byteLength(serialized, 'utf8') > MAX_CHECKPOINT_BYTES) {
+      throw new BadRequestException(
+        `state must be at most ${MAX_CHECKPOINT_BYTES} bytes when serialized.`,
+      );
+    }
+
+    const leaseToken = checkpoint.leaseId?.trim() || null;
+    if (task.leaseId !== null && task.leaseId !== leaseToken) {
+      throw new ConflictException(
+        'Checkpoint rejected: the supplied lease token is not the current one.',
+      );
+    }
+
+    const now = Date.now();
+    const result = await this.repository.appendCheckpoint({
+      id: `ckpt_${crypto.randomUUID()}`,
+      workspaceId,
+      taskId,
+      label,
+      state,
+      at: now,
+      leaseId: leaseToken,
+      actorUserId: userId,
+      actorAgentId: checkpoint.actorAgentId ?? null,
+    });
+
+    if (result) return result.checkpoint;
+
+    // The pre-check above can only be stale if another request changed the
+    // task between the read and the write. Re-read for an accurate answer.
+    const current = await this.requireTask(workspaceId, taskId);
+    throw new ConflictException(
+      `Checkpoint rejected for a task in status ${current.explorationStatus}.`,
+    );
+  }
+
+  /**
+   * Advances the intelligence pipeline independently of exploration. This is
+   * what makes "regenerate the OpenAPI spec" cheap: it never re-queues the
+   * crawl.
+   */
+  public async updateProcessingStatus(
+    workspaceId: string,
+    userId: string,
+    taskId: string,
+    status: TaskProcessingStatus,
+  ): Promise<ExplorationTask> {
+    if (!isTaskProcessingStatus(status)) {
+      throw new BadRequestException(`Unknown processing status: ${String(status)}.`);
+    }
+
+    const task = await this.requireTask(workspaceId, taskId);
+    if (task.processingStatus === status) return task.toDto();
+
+    if (!canTransitionProcessing(task.processingStatus, status)) {
+      throw new ConflictException(
+        `Processing cannot move from ${task.processingStatus} to ${status}.`,
+      );
+    }
+    if (
+      (status === 'QUEUED' || status === 'PROCESSING') &&
+      task.explorationStatus !== 'COMPLETED'
+    ) {
+      throw new ConflictException(
+        `Processing requires a completed exploration (current status: ${task.explorationStatus}).`,
+      );
+    }
+
+    const now = Date.now();
+    const updated = await this.repository.transitionProcessing(workspaceId, taskId, {
+      from: [task.processingStatus],
+      to: status,
+      at: now,
+      event: {
+        type: 'PROCESSING_STATUS_CHANGED',
+        fromStatus: null,
+        toStatus: null,
+        actorUserId: userId,
+        metadata: {
+          from: task.processingStatus,
+          to: status,
+          explorationStatus: task.explorationStatus,
+        },
+        createdAt: now,
+      },
+    });
+
+    if (updated) return updated.toDto();
+
+    const current = await this.requireTask(workspaceId, taskId);
+    throw new ConflictException(
+      `Processing changed to ${current.processingStatus} before this request applied.`,
+    );
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Agent-authenticated execution (M3)                                      */
+  /* ---------------------------------------------------------------------- */
+
+  /**
+   * Offers that were issued but never acknowledged. The gateway replays these
+   * when the agent reconnects, so a dropped socket during dispatch does not
+   * strand the task until its lease expires.
+   */
+  public async listPendingAssignments(
+    workspaceId: string,
+    agentId: string,
+  ): Promise<ExplorationTask[]> {
+    const tasks = await this.repository.findPendingAssignments(
+      agentId,
+      Date.now(),
+      MAX_SWEEP_BATCH,
+    );
+    return tasks
+      .filter((task) => task.workspaceId === workspaceId)
+      .map((task) => task.toDto());
+  }
+
+  /**
+   * Records that the agent accepted the lease. Idempotent: a replayed offer is
+   * acknowledged again without producing a second lifecycle event.
+   */
+  public async acknowledgeTask(
+    workspaceId: string,
+    agentId: string,
+    taskId: string,
+    leaseId: string,
+  ): Promise<ExplorationTask> {
+    const token = this.requireLeaseToken(leaseId);
+    const task = await this.requireTask(workspaceId, taskId);
+    this.assertAgentOwnership(task, agentId);
+
+    if (task.leaseId !== token) {
+      throw new ConflictException('Acknowledgement rejected: the lease token is not current.');
+    }
+    if (task.isLeaseExpired(Date.now())) {
+      throw new ConflictException('Acknowledgement rejected: the lease has expired.');
+    }
+    if (task.acknowledgedAt !== null) return task.toDto();
+
+    const now = Date.now();
+    const updated = await this.repository.acknowledgeLease(workspaceId, taskId, token, now, {
+      type: 'ACKNOWLEDGED',
+      fromStatus: task.explorationStatus,
+      toStatus: 'RUNNING',
+      actorAgentId: agentId,
+      metadata: { leaseId: token, attempt: task.attempts },
+      createdAt: now,
+    });
+
+    if (updated) return updated.toDto();
+
+    const current = await this.requireTask(workspaceId, taskId);
+    if (current.leaseId === token && current.acknowledgedAt !== null) {
+      return current.toDto();
+    }
+    throw new ConflictException('Acknowledgement rejected: the lease is no longer current.');
+  }
+
+  /**
+   * Stores agent progress and renews the lease in the same atomic update. A
+   * fenced agent gets a conflict and must stop: another execution owns the
+   * task now.
+   */
+  public async reportAgentProgress(
+    workspaceId: string,
+    agentId: string,
+    taskId: string,
+    leaseId: string,
+    report: { readonly percent: unknown; readonly message?: unknown },
+  ): Promise<ExplorationTask> {
+    const token = this.requireLeaseToken(leaseId);
+    const percent = this.normalizePercent(report.percent);
+    const message = this.normalizeProgressMessage(report.message);
+
+    const task = await this.requireTask(workspaceId, taskId);
+    this.assertAgentOwnership(task, agentId);
+
+    if (task.leaseId !== token) {
+      throw new ConflictException('Progress rejected: the lease token is not current.');
+    }
+    if (task.isLeaseExpired(Date.now())) {
+      throw new ConflictException('Progress rejected: the lease has expired.');
+    }
+
+    const now = Date.now();
+    const progress: ExplorationTaskProgress = { percent, message, updatedAt: now };
+    const leaseExpiresAt = now + this.config.taskLeaseTtlSeconds * 1000;
+
+    const updated = await this.repository.updateProgress(
+      workspaceId,
+      taskId,
+      token,
+      progress,
+      leaseExpiresAt,
+      {
+        type: 'PROGRESS_REPORTED',
+        fromStatus: null,
+        toStatus: null,
+        actorAgentId: agentId,
+        metadata: { percent, message, leaseExpiresAt },
+        createdAt: now,
+      },
+    );
+
+    if (!updated) {
+      throw new ConflictException('Progress rejected: the task is no longer executing.');
+    }
+    return updated.toDto();
+  }
+
+  public async renewAgentLease(
+    workspaceId: string,
+    agentId: string,
+    taskId: string,
+    leaseId: string,
+  ): Promise<ExplorationTask> {
+    const task = await this.requireTask(workspaceId, taskId);
+    this.assertAgentOwnership(task, agentId);
+    return this.renewTaskLease(workspaceId, taskId, leaseId);
+  }
+
+  /**
+   * Terminal or intermediate status from the agent that owns the task. The
+   * lease is checked against the stored row, not trusted from the message.
+   */
+  public async reportAgentStatus(
+    workspaceId: string,
+    agentId: string,
+    taskId: string,
+    leaseId: string | null,
+    status: ReportableExplorationTaskStatus,
+    error?: string,
+  ): Promise<ExplorationTask> {
+    const task = await this.requireTask(workspaceId, taskId);
+    this.assertAgentOwnership(task, agentId);
+
+    if (task.leaseId !== null && task.leaseId !== (leaseId ?? null)) {
+      throw new ConflictException('Status rejected: the lease token is not current.');
+    }
+
+    return this.reportStatus(workspaceId, null, taskId, {
+      status,
+      error,
+      leaseId,
+    });
+  }
+
+  public async recordAgentCheckpoint(
+    workspaceId: string,
+    agentId: string,
+    taskId: string,
+    leaseId: string,
+    label: string,
+    state: Record<string, unknown>,
+  ): Promise<ExplorationTaskCheckpoint> {
+    const task = await this.requireTask(workspaceId, taskId);
+    this.assertAgentOwnership(task, agentId);
+
+    if (task.leaseId !== leaseId) {
+      throw new ConflictException('Checkpoint rejected: the lease token is not current.');
+    }
+
+    return this.recordCheckpoint(workspaceId, null, taskId, {
+      label,
+      state,
+      leaseId,
+      actorAgentId: agentId,
+    });
+  }
+
+  private assertAgentOwnership(task: ExplorationTaskEntity, agentId: string): void {
+    if (task.assignedAgentId !== agentId) {
+      throw new ConflictException('Task is not assigned to this agent.');
+    }
+  }
+
+  private requireLeaseToken(raw: string): string {
+    const token = typeof raw === 'string' ? raw.trim() : '';
+    if (token.length === 0) {
+      throw new BadRequestException('leaseId is required.');
+    }
+    return token;
+  }
+
+  private normalizePercent(raw: unknown): number {
+    if (typeof raw !== 'number' || !Number.isInteger(raw)) {
+      throw new BadRequestException('percent must be an integer.');
+    }
+    if (raw < 0 || raw > 100) {
+      throw new BadRequestException('percent must be between 0 and 100.');
+    }
+    return raw;
+  }
+
+  private normalizeProgressMessage(raw: unknown): string | null {
+    if (raw === undefined || raw === null) return null;
+    if (typeof raw !== 'string') {
+      throw new BadRequestException('message must be a string.');
+    }
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) return null;
+    if (trimmed.length > MAX_PROGRESS_MESSAGE_LENGTH) {
+      throw new BadRequestException(
+        `message must be at most ${MAX_PROGRESS_MESSAGE_LENGTH} characters.`,
+      );
+    }
+    return trimmed;
+  }
+
+  private emitAssignment(task: ExplorationTask): void {
+    for (const listener of this.assignmentListeners) {
+      try {
+        listener(task);
+      } catch (err) {
+        this.logger.error(`Assignment listener failed: ${(err as Error).message}`);
+      }
+    }
+  }
+
+  private emitControl(event: TaskControlEvent): void {
+    for (const listener of this.controlListeners) {
+      try {
+        listener(event);
+      } catch (err) {
+        this.logger.error(`Control listener failed: ${(err as Error).message}`);
+      }
+    }
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Lease reclamation                                                        */
+  /* ---------------------------------------------------------------------- */
+
+  /**
+   * Returns expired leases to the queue, or fails the task when its retry
+   * budget is spent. Each reclaim is fenced on the exact lease token and
+   * expiry that was read, so a renewal that lands in between wins.
+   */
+  public async sweepExpiredLeases(now: number = Date.now()): Promise<number> {
+    const expired = await this.repository.findExpiredLeases(now, MAX_SWEEP_BATCH);
+    let reclaimed = 0;
+
+    for (const task of expired) {
+      if (task.leaseId === null || task.leaseExpiresAt === null) continue;
+
+      const exhausted = task.attempts >= task.maxAttempts;
+      const to: ExplorationTaskStatus = exhausted ? 'FAILED' : 'QUEUED';
+
+      const updated = await this.repository.transition(task.workspaceId, task.id, {
+        from: [task.explorationStatus],
+        to,
+        at: now,
+        expectLease: { leaseId: task.leaseId, expiresAt: task.leaseExpiresAt },
+        patch: {
+          assignedAgentId: null,
+          leaseId: null,
+          leaseExpiresAt: null,
+          acknowledgedAt: null,
+          progress: null,
+          lastError: exhausted
+            ? `Lease expired after ${task.attempts}/${task.maxAttempts} attempts.`
+            : null,
+        },
+        event: {
+          type: 'LEASE_EXPIRED',
+          fromStatus: task.explorationStatus,
+          toStatus: to,
+          actorUserId: null,
+          actorAgentId: task.assignedAgentId,
+          metadata: {
+            attempts: task.attempts,
+            maxAttempts: task.maxAttempts,
+            exhausted,
+          },
+          createdAt: now,
+        },
+      });
+
+      if (updated) reclaimed += 1;
+    }
+
+    return reclaimed;
+  }
+
+  public getLeaseTtlSeconds(): number {
+    return this.config.taskLeaseTtlSeconds;
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Validation helpers                                                       */
+  /* ---------------------------------------------------------------------- */
+
+  private async requireTask(
+    workspaceId: string,
+    taskId: string,
+  ): Promise<ExplorationTaskEntity> {
+    const task = await this.repository.findById(workspaceId, taskId);
+    if (!task) {
+      throw new NotFoundException(`Task ${taskId} not found in workspace ${workspaceId}.`);
+    }
+    return task;
+  }
+
+  private assertTransition(
+    task: ExplorationTaskEntity,
+    to: ExplorationTaskStatus,
+  ): void {
+    if (!canTransitionExploration(task.explorationStatus, to)) {
+      throw new ConflictException(
+        `Task cannot move from ${task.explorationStatus} to ${to}.`,
+      );
+    }
+  }
+
+  private async resolveConcurrentTransition(
+    workspaceId: string,
+    taskId: string,
+    action: string,
+    expected: ExplorationTaskStatus,
+  ): Promise<ExplorationTask> {
+    const current = await this.requireTask(workspaceId, taskId);
+    if (current.explorationStatus === expected) return current.toDto();
+    throw new ConflictException(
+      `Task changed to ${current.explorationStatus} before ${action} could be applied.`,
+    );
+  }
+
+  private assertSameRequest(task: ExplorationTaskEntity, fingerprint: string): void {
+    if (task.requestFingerprint !== fingerprint) {
+      throw new ConflictException(
+        'This Idempotency-Key was already used with a different task definition.',
+      );
+    }
+  }
+
+  private normalizeFailureReason(raw: unknown): string | null {
+    if (raw === undefined || raw === null) return null;
+    if (typeof raw !== 'string') {
+      throw new BadRequestException('error must be a string.');
+    }
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) return null;
+    if (trimmed.length > 2000) {
+      throw new BadRequestException('error must be at most 2000 characters.');
+    }
+    return trimmed;
+  }
+
+  private normalizeJobType(raw: unknown): ExplorationJobType {
+    if (raw === undefined || raw === null) return 'EXPLORATION';
+    if (raw !== 'TEST' && raw !== 'EXPLORATION') {
+      throw new BadRequestException('jobType must be TEST or EXPLORATION.');
+    }
+    return raw;
+  }
+
+  private normalizeStartUrl(raw: unknown, jobType: ExplorationJobType): string {
+    let candidate = raw;
+    if (candidate === undefined || candidate === null) {
+      if (jobType === 'TEST') {
+        candidate = DEFAULT_TEST_START_URL;
+      } else {
+        throw new BadRequestException('startUrl is required for EXPLORATION jobs.');
+      }
+    }
+    if (typeof candidate !== 'string') {
+      throw new BadRequestException('startUrl must be a string.');
+    }
+    const trimmed = candidate.trim();
+    if (trimmed.length === 0) {
+      if (jobType === 'TEST') return DEFAULT_TEST_START_URL;
+      throw new BadRequestException('startUrl is required for EXPLORATION jobs.');
+    }
+    if (trimmed.length > MAX_URL_LENGTH) {
+      throw new BadRequestException(
+        `startUrl must be between 1 and ${MAX_URL_LENGTH} characters.`,
+      );
+    }
+
+    let url: URL;
+    try {
+      url = new URL(trimmed);
+    } catch {
+      throw new BadRequestException('startUrl must be an absolute URL.');
+    }
+
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      throw new BadRequestException('startUrl must use http or https.');
+    }
+    if (url.username || url.password) {
+      throw new BadRequestException('startUrl must not embed credentials.');
+    }
+    // Fragments identify a position inside a document, not another document.
+    url.hash = '';
+    return url.toString();
+  }
+
+  private normalizeName(raw: unknown, startUrl: string): string {
+    if (raw === undefined || raw === null) {
+      const url = new URL(startUrl);
+      const derived = `${url.hostname}${url.pathname === '/' ? '' : url.pathname}`;
+      return derived.slice(0, MAX_NAME_LENGTH);
+    }
+    if (typeof raw !== 'string') {
+      throw new BadRequestException('name must be a string.');
+    }
+    const trimmed = raw.trim();
+    if (trimmed.length < 1 || trimmed.length > MAX_NAME_LENGTH) {
+      throw new BadRequestException(
+        `name must be between 1 and ${MAX_NAME_LENGTH} characters.`,
+      );
+    }
+    return trimmed;
+  }
+
+  private normalizeMaxAttempts(raw: unknown): number {
+    if (raw === undefined || raw === null) return DEFAULT_MAX_ATTEMPTS;
+    if (typeof raw !== 'number' || !Number.isInteger(raw)) {
+      throw new BadRequestException('maxAttempts must be an integer.');
+    }
+    if (raw < 1 || raw > MAX_ATTEMPTS_LIMIT) {
+      throw new BadRequestException(`maxAttempts must be between 1 and ${MAX_ATTEMPTS_LIMIT}.`);
+    }
+    return raw;
+  }
+
+  private normalizeScope(raw: unknown, startUrl: string): ExplorationTaskScope {
+    const provided = raw === undefined || raw === null ? {} : raw;
+    if (typeof provided !== 'object' || Array.isArray(provided)) {
+      throw new BadRequestException('scope must be an object.');
+    }
+
+    // Unknown keys are rejected rather than silently ignored: a typo in a
+    // crawl limit should fail the request, not produce an unbounded crawl.
+    for (const key of Object.keys(provided)) {
+      if (!(SCOPE_KEYS as readonly string[]).includes(key)) {
+        throw new BadRequestException(`scope.${key} is not a recognized field.`);
+      }
+    }
+
+    const record = provided as Record<string, unknown>;
+    const host = new URL(startUrl).hostname.toLowerCase();
+
+    let allowedDomains: string[];
+    if (record.allowedDomains === undefined || record.allowedDomains === null) {
+      allowedDomains = [host];
+    } else {
+      if (!Array.isArray(record.allowedDomains)) {
+        throw new BadRequestException('scope.allowedDomains must be an array of hostnames.');
+      }
+      if (record.allowedDomains.length > MAX_ALLOWED_DOMAINS) {
+        throw new BadRequestException(
+          `scope.allowedDomains may contain at most ${MAX_ALLOWED_DOMAINS} entries.`,
+        );
+      }
+      allowedDomains = Array.from(
+        new Set(
+          record.allowedDomains.map((value) => {
+            const candidate = typeof value === 'string' ? value.trim().toLowerCase() : '';
+            if (candidate.length === 0 || !DOMAIN_PATTERN.test(candidate)) {
+              throw new BadRequestException(
+                'scope.allowedDomains entries must be bare hostnames (no scheme, port, or path).',
+              );
+            }
+            return candidate;
+          }),
+        ),
+      ).sort();
+      if (allowedDomains.length === 0) {
+        throw new BadRequestException('scope.allowedDomains must not be empty.');
+      }
+    }
+
+    const maxDepth = this.boundInteger(record.maxDepth, 3, 1, 20, 'scope.maxDepth');
+    const maxPages = this.boundInteger(record.maxPages, 1000, 1, 10_000, 'scope.maxPages');
+
+    let includeSubdomains = false;
+    if (record.includeSubdomains !== undefined && record.includeSubdomains !== null) {
+      if (typeof record.includeSubdomains !== 'boolean') {
+        throw new BadRequestException('scope.includeSubdomains must be a boolean.');
+      }
+      includeSubdomains = record.includeSubdomains;
+    }
+
+    const scope: ExplorationTaskScope = {
+      allowedDomains,
+      maxDepth,
+      maxPages,
+      includeSubdomains,
+    };
+
+    if (Buffer.byteLength(JSON.stringify(scope), 'utf8') > MAX_SCOPE_BYTES) {
+      throw new BadRequestException(`scope must be at most ${MAX_SCOPE_BYTES} bytes.`);
+    }
+
+    return scope;
+  }
+
+  private boundInteger(
+    raw: unknown,
+    fallback: number,
+    min: number,
+    max: number,
+    field: string,
+  ): number {
+    if (raw === undefined || raw === null) return fallback;
+    if (typeof raw !== 'number' || !Number.isInteger(raw)) {
+      throw new BadRequestException(`${field} must be an integer.`);
+    }
+    if (raw < min || raw > max) {
+      throw new BadRequestException(`${field} must be between ${min} and ${max}.`);
+    }
+    return raw;
+  }
+
+  private normalizeIdempotencyKey(raw: unknown): string | null {
+    if (raw === undefined || raw === null) return null;
+    if (typeof raw !== 'string') {
+      throw new BadRequestException('Idempotency-Key must be a string.');
+    }
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) return null;
+    if (trimmed.length > MAX_IDEMPOTENCY_KEY_LENGTH) {
+      throw new BadRequestException(
+        `Idempotency-Key must be at most ${MAX_IDEMPOTENCY_KEY_LENGTH} characters.`,
+      );
+    }
+    if (!/^[\x20-\x7E]+$/.test(trimmed)) {
+      throw new BadRequestException('Idempotency-Key must be printable ASCII.');
+    }
+    return trimmed;
+  }
+
+  private parseStatusFilter(raw: string | undefined): ExplorationTaskStatus | null {
+    if (raw === undefined || raw.trim() === '') return null;
+    const value = raw.trim().toUpperCase();
+    if (!isExplorationTaskStatus(value)) {
+      throw new BadRequestException(`Unknown status filter: ${raw}.`);
+    }
+    return value;
+  }
+
+  private parseAgentFilter(raw: string | undefined): string | null {
+    if (raw === undefined) return null;
+    const trimmed = raw.trim();
+    if (trimmed === '') return null;
+    if (trimmed.length > 100) {
+      throw new BadRequestException('agentId filter is too long.');
+    }
+    return trimmed;
+  }
+
+  private parseLimit(raw: unknown): number {
+    if (raw === undefined || raw === null) return DEFAULT_LIST_LIMIT;
+    const value = typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : raw;
+    if (typeof value !== 'number' || !Number.isInteger(value)) {
+      throw new BadRequestException('limit must be an integer.');
+    }
+    if (value < 1 || value > MAX_LIST_LIMIT) {
+      throw new BadRequestException(`limit must be between 1 and ${MAX_LIST_LIMIT}.`);
+    }
+    return value;
+  }
+}
+
+function fingerprintOf(input: {
+  startUrl: string;
+  jobType: ExplorationJobType;
+  name: string;
+  scope: ExplorationTaskScope;
+  maxAttempts: number;
+}): string {
+  return crypto
+    .createHash('sha256')
+    .update(
+      JSON.stringify({
+        startUrl: input.startUrl,
+        jobType: input.jobType,
+        name: input.name,
+        scope: input.scope,
+        maxAttempts: input.maxAttempts,
+      }),
+      'utf8',
+    )
+    .digest('hex');
+}
+
+function encodeCursor(cursor: TaskCursor): string {
+  return Buffer.from(`${cursor.createdAt}:${cursor.id}`, 'utf8').toString('base64url');
+}
+
+function decodeCursor(raw: string): TaskCursor {
+  const text = Buffer.from(raw, 'base64url').toString('utf8');
+  const match = /^(\d{1,16}):(task_[A-Za-z0-9-]{1,64})$/.exec(text);
+  if (!match) {
+    throw new BadRequestException('cursor is invalid.');
+  }
+  return { createdAt: Number(match[1]), id: match[2] };
+}

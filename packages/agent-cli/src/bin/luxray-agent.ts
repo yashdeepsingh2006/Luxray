@@ -3,6 +3,7 @@ import * as os from 'node:os';
 import * as readline from 'node:readline/promises';
 import { CredentialVault, type StoredAgentCredentials } from '../vault/credential-vault.js';
 import { AgentClient } from '../client/agent-client.js';
+import { TaskExecutor } from '../execution/task-executor.js';
 import {
   LuxrayApiError,
   login,
@@ -51,6 +52,28 @@ function parseArgs(args: string[]): { command: string; flags: Record<string, str
   }
 
   return { command, flags };
+}
+
+function parsePositiveIntFlag(raw: string | undefined, fallback: number, max: number): number {
+  if (raw === undefined || raw === '') return fallback;
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > max) {
+    throw new Error(`Invalid numeric flag value "${raw}"; expected an integer between 1 and ${max}.`);
+  }
+  return parsed;
+}
+
+function parseNonNegativeIntFlag(
+  raw: string | undefined,
+  fallback: number,
+  max: number,
+): number {
+  if (raw === undefined || raw === '') return fallback;
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < 0 || parsed > max) {
+    throw new Error(`Invalid numeric flag value "${raw}"; expected an integer between 0 and ${max}.`);
+  }
+  return parsed;
 }
 
 async function readStdin(): Promise<string> {
@@ -156,8 +179,14 @@ Options for 'login' (agent credentials issued by the dashboard):
   --allow-insecure     Allow saving credentials if OS ACLs cannot be applied
 
 Options for 'start':
-  --ws <url>           Override WebSocket URL
-  --config <path>      Path to credentials file
+  --ws <url>                 Override WebSocket URL
+  --config <path>            Path to credentials file
+  --max-jobs <n>             Concurrent jobs this agent runs (default 1, max 16)
+  --max-job-ms <ms>          Local execution limit per job (default 120000)
+  --progress-interval-ms <ms> Minimum gap between progress frames (default 1000)
+  --lease-renew-ms <ms>      Lease renewal interval (default: one third of the lease)
+  --test-steps <n>           Steps in the M3 TEST job (default 5)
+  --test-step-delay-ms <ms>  Delay per TEST step (default 200)
 
 Environment Variables:
   LUXRAY_AGENT_TOKEN   Agent authentication token
@@ -412,26 +441,59 @@ Starting Luxray Agent:
   Gateway:    ${wsUrl}
 `);
 
-  const client = new AgentClient({
+  let client: AgentClient;
+  const executor = new TaskExecutor({
+    agentId: creds.agentId,
+    send: (message) => client.sendTaskMessage(message),
+    maxConcurrentJobs: parsePositiveIntFlag(flags['max-jobs'], 1, 16),
+    maxJobDurationMs: parsePositiveIntFlag(flags['max-job-ms'], 120_000, 86_400_000),
+    progressIntervalMs: parsePositiveIntFlag(flags['progress-interval-ms'], 1_000, 60_000),
+    leaseRenewIntervalMs: flags['lease-renew-ms']
+      ? parsePositiveIntFlag(flags['lease-renew-ms'], 30_000, 86_400_000)
+      : undefined,
+    // The TEST job is the only executable job in M3. Its shape is
+    // configurable so operators can exercise cancellation and timeouts
+    // against a real agent without waiting on a browser.
+    testSteps: flags['test-steps']
+      ? parsePositiveIntFlag(flags['test-steps'], 5, 10_000)
+      : undefined,
+    testStepDelayMs: flags['test-step-delay-ms']
+      ? parseNonNegativeIntFlag(flags['test-step-delay-ms'], 200, 60_000)
+      : undefined,
+  });
+
+  client = new AgentClient({
     wsUrl,
     agentId: creds.agentId,
     token: creds.token,
     onRevoked: (msg) => {
       console.error(`\nAgent credentials revoked: ${msg.reason}. Exiting.`);
-      process.exit(1);
+      void executor.shutdown().finally(() => process.exit(1));
     },
     onDisconnect: (code, reason) => {
       if (code === 4401) {
         console.error('\nAuthentication failed: credentials invalid or revoked. Exiting.');
-        process.exit(1);
+        void executor.shutdown().finally(() => process.exit(1));
       }
     },
+    onTaskOffer: (msg) => executor.handleOffer(msg),
+    onTaskCancel: (msg) => executor.handleCancel(msg),
+    onTaskPause: (msg) => executor.handlePause(msg),
+    onTaskRenewed: (msg) => executor.handleRenewed(msg),
+    onTaskNack: (msg) => executor.handleNack(msg),
   });
 
-  const shutdown = () => {
+  let stopping = false;
+  const shutdown = (): void => {
+    if (stopping) return;
+    stopping = true;
     console.log('\nShutting down agent gracefully...');
-    client.disconnect();
-    setTimeout(() => process.exit(0), 500);
+    // Abort in-flight jobs first so the server sees the lease abandoned
+    // rather than a completion that races the disconnect.
+    void executor.shutdown().finally(() => {
+      client.disconnect();
+      setTimeout(() => process.exit(0), 200);
+    });
   };
 
   process.on('SIGINT', shutdown);
@@ -442,6 +504,7 @@ Starting Luxray Agent:
     console.log('Agent is online and waiting for exploration tasks.\nPress Ctrl+C to stop.');
   } catch (err: any) {
     console.error(`Failed to connect to gateway: ${err.message}`);
+    await executor.shutdown();
   }
 }
 

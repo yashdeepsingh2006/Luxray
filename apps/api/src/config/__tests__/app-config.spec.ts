@@ -68,6 +68,19 @@ describe('loadConfig', () => {
     );
   });
 
+  it('defaults the task lease TTL to five minutes', () => {
+    expect(loadConfig({ ...baseEnv }).taskLeaseTtlSeconds).toBe(300);
+    expect(
+      loadConfig({ ...baseEnv, TASK_LEASE_TTL_SECONDS: '45' }).taskLeaseTtlSeconds,
+    ).toBe(45);
+  });
+
+  it('rejects a non-positive task lease TTL', () => {
+    expect(() => loadConfig({ ...baseEnv, TASK_LEASE_TTL_SECONDS: '0' })).toThrow(
+      /TASK_LEASE_TTL_SECONDS/,
+    );
+  });
+
   it('reports every problem at once', () => {
     try {
       loadConfig({} as NodeJS.ProcessEnv);

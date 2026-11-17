@@ -25,6 +25,7 @@ export function testConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     heartbeatTimeoutMs: 30_000,
     allowRegistration: true,
     registrationLimitPerHour: 10,
+    taskLeaseTtlSeconds: 300,
     isProduction: false,
     ...overrides,
   };

@@ -630,7 +630,18 @@ export type AgentProtocolMessageType =
   | 'agent.heartbeat.ack'
   | 'agent.status'
   | 'agent.error'
-  | 'agent.revoked';
+  | 'agent.revoked'
+  | 'task.offer'
+  | 'task.ack'
+  | 'task.progress'
+  | 'task.checkpoint'
+  | 'task.complete'
+  | 'task.fail'
+  | 'task.renew'
+  | 'task.renewed'
+  | 'task.cancel'
+  | 'task.pause'
+  | 'task.nack';
 
 export interface BaseAgentMessage {
   readonly type: AgentProtocolMessageType;
@@ -687,6 +698,141 @@ export interface AgentRevokedMessage extends BaseAgentMessage {
   readonly reason: string;
 }
 
+/* -------------------------------------------------------------------------- */
+/* Task channel (M3)                                                          */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Assignment offer pushed to the agent that owns the task's lease.
+ *
+ * The full task is included so the agent never has to fetch it over HTTP
+ * before it can start, and so the accepted work is captured by the same
+ * message that authenticates the lease.
+ */
+export interface AgentTaskOfferMessage extends BaseAgentMessage {
+  readonly type: 'task.offer';
+  readonly agentId: string;
+  readonly task: ExplorationTask;
+  readonly leaseId: string;
+  readonly leaseExpiresAt: number;
+  /** One-based dispatch attempt, matching the task's consumed retry budget. */
+  readonly attempt: number;
+}
+
+/**
+ * Confirms that the agent accepted the lease and started the job. Idempotent:
+ * replaying an acknowledgement for the current lease is not an error.
+ */
+export interface AgentTaskAckMessage extends BaseAgentMessage {
+  readonly type: 'task.ack';
+  readonly agentId: string;
+  readonly taskId: string;
+  readonly leaseId: string;
+}
+
+/**
+ * Execution progress. Also renews the lease, so an agent that reports progress
+ * does not need a separate renewal for the same interval.
+ */
+export interface AgentTaskProgressMessage extends BaseAgentMessage {
+  readonly type: 'task.progress';
+  readonly agentId: string;
+  readonly taskId: string;
+  readonly leaseId: string;
+  /** Completion percentage, 0-100. */
+  readonly percent: number;
+  /** Short human-readable stage description. */
+  readonly message?: string;
+}
+
+/** Durable recovery point written by the agent holding the lease. */
+export interface AgentTaskCheckpointMessage extends BaseAgentMessage {
+  readonly type: 'task.checkpoint';
+  readonly agentId: string;
+  readonly taskId: string;
+  readonly leaseId: string;
+  readonly label: string;
+  readonly state: Record<string, unknown>;
+}
+
+export interface AgentTaskCompleteMessage extends BaseAgentMessage {
+  readonly type: 'task.complete';
+  readonly agentId: string;
+  readonly taskId: string;
+  readonly leaseId: string;
+  /** Execution summary recorded in the task history. */
+  readonly summary?: Record<string, unknown>;
+}
+
+export interface AgentTaskFailMessage extends BaseAgentMessage {
+  readonly type: 'task.fail';
+  readonly agentId: string;
+  readonly taskId: string;
+  readonly leaseId: string;
+  readonly error: string;
+}
+
+/** Explicit lease extension for long silent phases. */
+export interface AgentTaskRenewMessage extends BaseAgentMessage {
+  readonly type: 'task.renew';
+  readonly agentId: string;
+  readonly taskId: string;
+  readonly leaseId: string;
+}
+
+export interface AgentTaskRenewedMessage extends BaseAgentMessage {
+  readonly type: 'task.renewed';
+  readonly taskId: string;
+  readonly leaseId: string;
+  readonly leaseExpiresAt: number;
+}
+
+/** Control-plane stop. The server has already cleared the lease. */
+export interface AgentTaskCancelMessage extends BaseAgentMessage {
+  readonly type: 'task.cancel';
+  readonly taskId: string;
+  /** Lease the server cancelled; null when the task held none. */
+  readonly leaseId: string | null;
+  readonly reason: string;
+}
+
+/** Control-plane pause. The server has already cleared the lease. */
+export interface AgentTaskPauseMessage extends BaseAgentMessage {
+  readonly type: 'task.pause';
+  readonly taskId: string;
+  readonly reason: string;
+}
+
+/**
+ * Rejection of an agent task action. `retryable` is false for fencing errors:
+ * the agent must stop, because another execution now owns the task.
+ */
+export interface AgentTaskNackMessage extends BaseAgentMessage {
+  readonly type: 'task.nack';
+  readonly taskId: string;
+  readonly leaseId: string | null;
+  readonly code: string;
+  readonly message: string;
+  readonly retryable: boolean;
+}
+
+/** Messages an authenticated agent may send for task execution. */
+export type AgentTaskClientMessage =
+  | AgentTaskAckMessage
+  | AgentTaskProgressMessage
+  | AgentTaskCheckpointMessage
+  | AgentTaskCompleteMessage
+  | AgentTaskFailMessage
+  | AgentTaskRenewMessage;
+
+/** Messages the server pushes to an authenticated agent for task execution. */
+export type AgentTaskServerMessage =
+  | AgentTaskOfferMessage
+  | AgentTaskRenewedMessage
+  | AgentTaskCancelMessage
+  | AgentTaskPauseMessage
+  | AgentTaskNackMessage;
+
 export type AgentProtocolMessage =
   | AgentHelloMessage
   | AgentConnectedMessage
@@ -694,7 +840,9 @@ export type AgentProtocolMessage =
   | AgentHeartbeatAckMessage
   | AgentStatusMessage
   | AgentErrorMessage
-  | AgentRevokedMessage;
+  | AgentRevokedMessage
+  | AgentTaskClientMessage
+  | AgentTaskServerMessage;
 
 
 
@@ -741,3 +889,215 @@ export interface RegisterRequest {
 
 /** Registration signs the new account in, so the shape matches login. */
 export type RegisterResponse = LoginResponse;
+
+/* ========================================================================== */
+/* Exploration Task Contracts                                                 */
+/* ========================================================================== */
+
+/**
+ * Lifecycle of the exploration itself (browser crawling, discovery).
+ *
+ * This is deliberately separate from {@link TaskProcessingStatus}: a failed
+ * OpenAPI/schema generation can be retried against the already-captured
+ * evidence without crawling the site again.
+ */
+export type ExplorationTaskStatus =
+  | 'QUEUED'
+  | 'INITIALIZING'
+  | 'RUNNING'
+  | 'WAITING_FOR_AUTHENTICATION'
+  | 'PAUSED'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'CANCELLED';
+
+/**
+ * Lifecycle of the downstream intelligence pipeline that consumes an
+ * exploration's evidence. Independent of {@link ExplorationTaskStatus}.
+ */
+export type TaskProcessingStatus =
+  | 'NOT_STARTED'
+  | 'QUEUED'
+  | 'PROCESSING'
+  | 'COMPLETED'
+  | 'FAILED';
+
+/**
+ * Crawl boundaries stored with the task so an execution agent receives a
+ * complete, immutable dispatch payload rather than reconstructing defaults.
+ */
+export interface ExplorationTaskScope {
+  /** Hostnames the agent may visit. Empty means "the start URL's hostname". */
+  readonly allowedDomains?: readonly string[];
+  /** Maximum link-follow depth from the start URL. */
+  readonly maxDepth?: number;
+  /** Maximum pages to visit during the exploration. */
+  readonly maxPages?: number;
+  /** Whether subdomains of an allowed domain are in scope. */
+  readonly includeSubdomains?: boolean;
+}
+
+/**
+ * What an execution agent is asked to do.
+ *
+ * M3 ships the deterministic `TEST` job so the dispatch, lease, progress,
+ * cancellation and recovery paths can be proven without a browser. `EXPLORATION`
+ * is reserved for the isolated browser worker in M4 and is not executable yet.
+ */
+export type ExplorationJobType = 'TEST' | 'EXPLORATION';
+
+/**
+ * Last progress an execution agent reported. Coarse by design: this is for
+ * operator visibility, while durable recovery state belongs in checkpoints.
+ */
+export interface ExplorationTaskProgress {
+  /** Completion percentage, 0-100. */
+  readonly percent: number;
+  readonly message: string | null;
+  readonly updatedAt: number;
+}
+
+export interface ExplorationTask {
+  readonly id: string;
+  /** Tenant isolation boundary. */
+  readonly workspaceId: string;
+  readonly createdByUserId: string;
+  readonly name: string;
+  readonly startUrl: string;
+  readonly jobType: ExplorationJobType;
+  readonly scope: ExplorationTaskScope;
+  readonly explorationStatus: ExplorationTaskStatus;
+  readonly processingStatus: TaskProcessingStatus;
+  readonly assignedAgentId: string | null;
+  /** Fencing token for the current execution lease; null when unleased. */
+  readonly leaseId: string | null;
+  readonly leaseExpiresAt: number | null;
+  /**
+   * When the assigned agent confirmed it accepted the lease. Null means the
+   * offer is still pending: the gateway re-sends pending offers on reconnect.
+   */
+  readonly acknowledgedAt: number | null;
+  readonly progress: ExplorationTaskProgress | null;
+  /** Number of times the task has been dispatched to an agent. */
+  readonly attempts: number;
+  readonly maxAttempts: number;
+  readonly lastError: string | null;
+  readonly idempotencyKey: string | null;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly startedAt: number | null;
+  readonly completedAt: number | null;
+  readonly pausedAt: number | null;
+  readonly cancelledAt: number | null;
+  readonly lastCheckpointAt: number | null;
+}
+
+export type ExplorationTaskEventType =
+  | 'CREATED'
+  | 'STATUS_CHANGED'
+  | 'ASSIGNED'
+  | 'ACKNOWLEDGED'
+  | 'PROGRESS_REPORTED'
+  | 'LEASE_RENEWED'
+  | 'LEASE_EXPIRED'
+  | 'CANCELLED'
+  | 'PAUSED'
+  | 'RESUMED'
+  | 'RETRY_SCHEDULED'
+  | 'CHECKPOINT_RECORDED'
+  | 'PROCESSING_STATUS_CHANGED';
+
+/** Append-only audit record for a task's lifecycle. */
+export interface ExplorationTaskEvent {
+  readonly id: string;
+  readonly taskId: string;
+  /**
+   * Monotonic per-task ordering key. History is sorted by this, not by
+   * `createdAt`, so events that share a millisecond keep a stable order.
+   */
+  readonly sequence: number;
+  readonly type: ExplorationTaskEventType;
+  readonly fromStatus: ExplorationTaskStatus | null;
+  readonly toStatus: ExplorationTaskStatus | null;
+  readonly actorUserId: string | null;
+  readonly actorAgentId: string | null;
+  readonly metadata?: Record<string, unknown>;
+  readonly createdAt: number;
+}
+
+/**
+ * Durable recovery point. Checkpoints are ordered per task and are never
+ * mutated; recovery replays the newest one an execution agent acknowledged.
+ */
+export interface ExplorationTaskCheckpoint {
+  readonly id: string;
+  readonly taskId: string;
+  readonly sequence: number;
+  readonly label: string;
+  readonly state: Record<string, unknown>;
+  readonly createdAt: number;
+}
+
+export interface CreateExplorationTaskRequest {
+  /**
+   * Absolute HTTP(S) URL. Optional for `TEST` jobs, which do not visit the
+   * network and default to a reserved `.invalid` host.
+   */
+  readonly startUrl?: string;
+  /** Defaults to EXPLORATION. M3 can only execute TEST. */
+  readonly jobType?: ExplorationJobType;
+  readonly name?: string;
+  readonly scope?: ExplorationTaskScope;
+  readonly maxAttempts?: number;
+}
+
+export interface ListExplorationTasksQuery {
+  readonly status?: ExplorationTaskStatus;
+  readonly agentId?: string;
+  readonly limit?: number;
+  readonly cursor?: string | null;
+}
+
+export interface ListExplorationTasksResponse {
+  readonly tasks: readonly ExplorationTask[];
+  /** Opaque cursor; pass it back to fetch the next page. */
+  readonly nextCursor: string | null;
+}
+
+export interface AssignExplorationTaskRequest {
+  readonly agentId: string;
+}
+
+export interface RenewTaskLeaseRequest {
+  /** Lease token returned by assignment. A stale token is rejected. */
+  readonly leaseId: string;
+}
+
+export interface RecordCheckpointRequest {
+  readonly label: string;
+  readonly state: Record<string, unknown>;
+  /**
+   * Required while the task is leased. Prevents a superseded execution agent
+   * from writing checkpoints over the current one's state.
+   */
+  readonly leaseId?: string;
+}
+
+export interface UpdateTaskProcessingStatusRequest {
+  readonly status: TaskProcessingStatus;
+}
+
+/** Statuses an execution agent is allowed to report for itself. */
+export type ReportableExplorationTaskStatus =
+  | 'RUNNING'
+  | 'WAITING_FOR_AUTHENTICATION'
+  | 'COMPLETED'
+  | 'FAILED';
+
+export interface ReportExplorationTaskStatusRequest {
+  readonly status: ReportableExplorationTaskStatus;
+  /** Human-readable failure reason; required when `status` is FAILED. */
+  readonly error?: string;
+  /** Required while the task is leased; fences out a superseded agent. */
+  readonly leaseId?: string;
+}
