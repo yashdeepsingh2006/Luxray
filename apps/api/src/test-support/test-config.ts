@@ -14,15 +14,17 @@ export function testJwtConfig(overrides: Partial<JwtConfig> = {}): JwtConfig {
 
 export function testConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   return {
-    httpPort: 3000,
+    httpPort: 4000,
     wsHost: '127.0.0.1',
-    wsPort: 3001,
+    wsPort: 4001,
     wsPath: '/v1/agent/socket',
     corsOrigins: ['http://localhost:3000'],
     databaseUrl: 'postgres://test',
     jwt: testJwtConfig(),
     maxAgentsPerWorkspace: 100,
     heartbeatTimeoutMs: 30_000,
+    allowRegistration: true,
+    registrationLimitPerHour: 10,
     isProduction: false,
     ...overrides,
   };

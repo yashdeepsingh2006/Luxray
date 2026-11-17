@@ -1,5 +1,6 @@
 import * as crypto from 'node:crypto';
 import { loadConfig } from '../config/app-config';
+import { loadEnvironment } from '../config/load-env';
 import { DatabaseService } from '../database/database.service';
 import { PostgresIdentityRepository } from '../modules/identity/postgres-identity.repository';
 import { PasswordService } from '../modules/identity/password.service';
@@ -21,6 +22,7 @@ const DEFAULT_WORKSPACE_NAME = 'Demo Workspace';
  *                           creating a workspace, member when joining)
  */
 async function main(): Promise<void> {
+  loadEnvironment();
   const config = loadConfig();
 
   if (config.isProduction && process.env.ALLOW_SEED_IN_PRODUCTION !== '1') {

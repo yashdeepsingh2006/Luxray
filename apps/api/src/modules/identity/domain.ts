@@ -47,3 +47,17 @@ export interface AuthenticatedPrincipal {
   readonly workspaceId: string;
   readonly role: WorkspaceRole;
 }
+
+/**
+ * Raised when the unique email index rejects an account creation.
+ *
+ * Registration checks for an existing account first, but two concurrent
+ * requests can slip past that check; the database is the authority, and this
+ * error lets the service answer 409 without leaking constraint names.
+ */
+export class EmailAlreadyRegisteredError extends Error {
+  constructor(public readonly email: string) {
+    super(`An account already exists for ${email}.`);
+    this.name = 'EmailAlreadyRegisteredError';
+  }
+}

@@ -731,3 +731,13 @@ export interface LoginResponse {
   readonly user: AuthUser;
   readonly workspaces: readonly AuthWorkspaceSummary[];
 }
+
+export interface RegisterRequest {
+  readonly email: string;
+  readonly password: string;
+  /** Optional; defaults to a workspace named after the account. */
+  readonly workspaceName?: string;
+}
+
+/** Registration signs the new account in, so the shape matches login. */
+export type RegisterResponse = LoginResponse;

@@ -41,7 +41,7 @@ async function readErrorDetail(res: Response): Promise<string> {
 export function useAgents({
   workspaceId = null,
   accessToken = null,
-  apiUrl = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3000",
+  apiUrl = process.env.NEXT_PUBLIC_API_URL || "http://localhost:4000",
   pollingIntervalMs = 5000,
 }: UseAgentsOptions = {}) {
   const [agents, setAgents] = useState<AgentDevice[]>([]);

@@ -6,6 +6,7 @@ import { IDENTITY_REPOSITORY } from './identity.repository';
 import { JwtService } from './jwt.service';
 import { PasswordService } from './password.service';
 import { PostgresIdentityRepository } from './postgres-identity.repository';
+import { RegistrationRateLimiter } from './registration-rate-limiter';
 import { WorkspaceAccessGuard } from './workspace-access.guard';
 
 @Module({
@@ -22,6 +23,7 @@ import { WorkspaceAccessGuard } from './workspace-access.guard';
       useClass: PostgresIdentityRepository,
     },
     AuthService,
+    RegistrationRateLimiter,
     WorkspaceAccessGuard,
   ],
   exports: [IDENTITY_REPOSITORY, JwtService, PasswordService, AuthService, WorkspaceAccessGuard],

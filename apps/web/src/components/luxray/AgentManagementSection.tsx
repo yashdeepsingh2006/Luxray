@@ -8,7 +8,8 @@ import { useDashboardSession } from "@/lib/dashboard-session";
 import { AgentSignInCard } from "@/components/luxray/AgentSignInCard";
 
 export function AgentManagementSection() {
-  const { session, isHydrated, isSigningIn, error, signIn, signOut } = useDashboardSession();
+  const { session, isHydrated, isSigningIn, error, signIn, signUp, signOut, clearError } =
+    useDashboardSession();
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string | null>(null);
 
   if (!isHydrated) {
@@ -16,7 +17,15 @@ export function AgentManagementSection() {
   }
 
   if (!session) {
-    return <AgentSignInCard onSignIn={signIn} isSigningIn={isSigningIn} error={error} />;
+    return (
+      <AgentSignInCard
+        onSignIn={signIn}
+        onSignUp={signUp}
+        onClearError={clearError}
+        isSigningIn={isSigningIn}
+        error={error}
+      />
+    );
   }
 
   const workspaces = session.workspaces;
@@ -208,14 +217,22 @@ function AgentManagementPanel({
             <span>Connect New Agent</span>
           </button>
 
-          <button
-            type="button"
-            onClick={onSignOut}
-            title={`Signed in as ${userEmail}`}
-            className="px-3.5 py-2.5 rounded-xl border border-zinc-800 text-zinc-400 hover:text-white hover:bg-zinc-900 text-xs transition-colors cursor-pointer"
-          >
-            Sign out
-          </button>
+          <div className="flex items-center gap-2">
+            <span
+              className="hidden sm:inline max-w-[16rem] truncate font-mono text-[11px] text-zinc-500"
+              title="Signed in with a verified session token"
+            >
+              {userEmail}
+            </span>
+
+            <button
+              type="button"
+              onClick={onSignOut}
+              className="px-3.5 py-2.5 rounded-xl border border-zinc-800 text-zinc-400 hover:text-white hover:bg-zinc-900 text-xs transition-colors cursor-pointer"
+            >
+              Sign out
+            </button>
+          </div>
         </div>
       </div>
 

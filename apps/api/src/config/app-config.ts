@@ -4,7 +4,10 @@
  * Every value the API needs at runtime is resolved here once, at startup, and
  * injected as a frozen object. Configuration errors fail fast and loudly rather
  * than surfacing as confusing runtime behaviour (the previous default sprawl
- * between ports 3000/3001 is exactly the class of bug this prevents).
+ * between the API and gateway ports is exactly the class of bug this prevents).
+ *
+ * The defaults keep the API off ports 3000/3001: the Next.js dashboard owns
+ * 3000, so an API that also claimed it could never run alongside the web app.
  */
 
 export interface JwtConfig {
@@ -24,6 +27,10 @@ export interface AppConfig {
   readonly jwt: JwtConfig;
   readonly maxAgentsPerWorkspace: number;
   readonly heartbeatTimeoutMs: number;
+  /** Self-service account creation. Off in production unless explicitly enabled. */
+  readonly allowRegistration: boolean;
+  /** Maximum registration attempts accepted per client IP per hour. */
+  readonly registrationLimitPerHour: number;
   readonly isProduction: boolean;
 }
 
@@ -51,6 +58,20 @@ function parsePositiveInt(
     return fallback;
   }
   return parsed;
+}
+
+function parseBoolean(
+  value: string | undefined,
+  fallback: boolean,
+  name: string,
+  errors: string[],
+): boolean {
+  if (value === undefined || value.trim() === '') return fallback;
+  const normalized = value.trim().toLowerCase();
+  if (['1', 'true', 'yes', 'on'].includes(normalized)) return true;
+  if (['0', 'false', 'no', 'off'].includes(normalized)) return false;
+  errors.push(`${name} must be one of true/false/1/0/yes/no (received "${value}").`);
+  return fallback;
 }
 
 function parseOrigins(value: string | undefined, isProduction: boolean, errors: string[]): string[] {
@@ -85,8 +106,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const errors: string[] = [];
   const isProduction = env.NODE_ENV === 'production';
 
-  const httpPort = parsePositiveInt(env.HTTP_PORT ?? env.PORT, 3000, 'HTTP_PORT', errors);
-  const wsPort = parsePositiveInt(env.WS_PORT, 3001, 'WS_PORT', errors);
+  const httpPort = parsePositiveInt(env.HTTP_PORT ?? env.PORT, 4000, 'HTTP_PORT', errors);
+  const wsPort = parsePositiveInt(env.WS_PORT, 4001, 'WS_PORT', errors);
 
   if (httpPort === wsPort) {
     errors.push(
@@ -127,6 +148,22 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
 
   const jwtTtlSeconds = parsePositiveInt(env.JWT_TTL_SECONDS, 3600, 'JWT_TTL_SECONDS', errors);
 
+  // Closed by default in production: a self-hosted instance must opt in
+  // explicitly rather than discovering that anyone can create an account.
+  const allowRegistration = parseBoolean(
+    env.ALLOW_REGISTRATION,
+    !isProduction,
+    'ALLOW_REGISTRATION',
+    errors,
+  );
+
+  const registrationLimitPerHour = parsePositiveInt(
+    env.REGISTRATION_LIMIT_PER_HOUR,
+    10,
+    'REGISTRATION_LIMIT_PER_HOUR',
+    errors,
+  );
+
   if (errors.length > 0) {
     throw new ConfigurationError(`Invalid configuration:\n  - ${errors.join('\n  - ')}`);
   }
@@ -146,6 +183,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     }),
     maxAgentsPerWorkspace,
     heartbeatTimeoutMs,
+    allowRegistration,
+    registrationLimitPerHour,
     isProduction,
   });
 }

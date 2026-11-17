@@ -91,8 +91,8 @@ export class CredentialVault {
     const envToken = process.env.LUXRAY_AGENT_TOKEN;
     const envAgentId = process.env.LUXRAY_AGENT_ID;
     const envWorkspaceId = process.env.LUXRAY_WORKSPACE_ID;
-    const envApiUrl = process.env.LUXRAY_API_URL || 'http://localhost:3000';
-    const envWsUrl = process.env.LUXRAY_WS_URL || 'ws://127.0.0.1:3001/v1/agent/socket';
+    const envApiUrl = process.env.LUXRAY_API_URL || 'http://localhost:4000';
+    const envWsUrl = process.env.LUXRAY_WS_URL || 'ws://127.0.0.1:4001/v1/agent/socket';
 
     if (envToken && envAgentId && envWorkspaceId) {
       return {
@@ -122,7 +122,7 @@ export class CredentialVault {
       }
 
       return {
-        apiUrl: parsed.apiUrl || 'http://localhost:3000',
+        apiUrl: parsed.apiUrl || 'http://localhost:4000',
         wsUrl: parsed.wsUrl,
         workspaceId: parsed.workspaceId,
         agentId: parsed.agentId,

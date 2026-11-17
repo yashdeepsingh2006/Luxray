@@ -13,6 +13,7 @@ import type {
   UserRecord,
   WorkspaceRecord,
 } from './domain';
+import { EmailAlreadyRegisteredError } from './domain';
 import type { IdentityRepository } from './identity.repository';
 
 @Injectable()
@@ -47,6 +48,48 @@ export class PostgresIdentityRepository implements IdentityRepository {
     const row = result.rows[0];
     if (!row) throw new Error('Failed to persist user.');
     return toUserRecord(row);
+  }
+
+  /**
+   * Creates the user, workspace, and owner membership in one transaction so a
+   * failure cannot leave an account without a workspace.
+   */
+  public async createAccount(input: {
+    user: UserRecord;
+    workspace: WorkspaceRecord;
+    membership: MembershipRecord;
+  }): Promise<void> {
+    try {
+      await this.db.withTransaction(async (client) => {
+        await client.query(
+          `INSERT INTO users (id, email, password_hash, created_at)
+           VALUES ($1, $2, $3, $4)`,
+          [input.user.id, input.user.email, input.user.passwordHash, input.user.createdAt],
+        );
+        await client.query(
+          `INSERT INTO workspaces (id, name, created_at)
+           VALUES ($1, $2, $3)`,
+          [input.workspace.id, input.workspace.name, input.workspace.createdAt],
+        );
+        await client.query(
+          `INSERT INTO workspace_members (workspace_id, user_id, role, created_at)
+           VALUES ($1, $2, $3, $4)`,
+          [
+            input.membership.workspaceId,
+            input.membership.userId,
+            input.membership.role,
+            input.membership.createdAt,
+          ],
+        );
+      });
+    } catch (error) {
+      // Every identifier here is a UUID we generated, so a unique violation can
+      // only mean the email was claimed concurrently.
+      if (isUniqueViolation(error)) {
+        throw new EmailAlreadyRegisteredError(input.user.email);
+      }
+      throw error;
+    }
   }
 
   public async findWorkspaceById(id: string): Promise<WorkspaceRecord | null> {
@@ -114,4 +157,9 @@ export class PostgresIdentityRepository implements IdentityRepository {
     await this.db.query('DELETE FROM workspaces');
     await this.db.query('DELETE FROM users');
   }
+}
+
+function isUniqueViolation(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  return (error as { code?: unknown }).code === '23505';
 }

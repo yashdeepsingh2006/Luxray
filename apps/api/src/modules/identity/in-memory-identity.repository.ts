@@ -3,6 +3,7 @@ import type {
   UserRecord,
   WorkspaceRecord,
 } from './domain';
+import { EmailAlreadyRegisteredError } from './domain';
 import type { IdentityRepository } from './identity.repository';
 
 /**
@@ -29,6 +30,22 @@ export class InMemoryIdentityRepository implements IdentityRepository {
   public async createUser(user: UserRecord): Promise<UserRecord> {
     this.users.set(user.id, user);
     return user;
+  }
+
+  public async createAccount(input: {
+    user: UserRecord;
+    workspace: WorkspaceRecord;
+    membership: MembershipRecord;
+  }): Promise<void> {
+    if (await this.findUserByEmail(input.user.email)) {
+      throw new EmailAlreadyRegisteredError(input.user.email);
+    }
+    this.users.set(input.user.id, input.user);
+    this.workspaces.set(input.workspace.id, input.workspace);
+    this.memberships.set(
+      `${input.membership.workspaceId}:${input.membership.userId}`,
+      input.membership,
+    );
   }
 
   public async findWorkspaceById(id: string): Promise<WorkspaceRecord | null> {

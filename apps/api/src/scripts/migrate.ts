@@ -1,4 +1,5 @@
 import { loadConfig } from '../config/app-config';
+import { loadEnvironment } from '../config/load-env';
 import { DatabaseService } from '../database/database.service';
 
 /**
@@ -7,6 +8,7 @@ import { DatabaseService } from '../database/database.service';
  * inspecting a database before rolling out a new build.
  */
 async function main(): Promise<void> {
+  loadEnvironment();
   const config = loadConfig();
   const db = new DatabaseService(config);
 

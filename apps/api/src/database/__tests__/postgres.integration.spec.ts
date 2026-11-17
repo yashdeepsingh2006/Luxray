@@ -1,19 +1,30 @@
 import * as crypto from 'node:crypto';
 import { DatabaseService } from '../database.service';
 import { PostgresIdentityRepository } from '../../modules/identity/postgres-identity.repository';
+import { EmailAlreadyRegisteredError } from '../../modules/identity/domain';
 import { PostgresAgentRepository } from '../../modules/agents/storage/postgres-agent.repository';
 import { AgentEntity } from '../../modules/agents/domain/agent.entity';
 import { testConfig } from '../../test-support/test-config';
 
 /**
  * These tests exercise the real PostgreSQL adapters. They are skipped unless
- * DATABASE_URL is set, so `pnpm test` stays hermetic while CI (and local
- * verification) can run them against a live database:
+ * TEST_DATABASE_URL is set to a database dedicated to testing, because the
+ * suite truncates every table it uses.
  *
- *   $env:DATABASE_URL = 'postgres://luxray:luxray@localhost:5433/luxray'
+ * Requiring a separate variable is deliberate: pointing DATABASE_URL at a
+ * development or staging database and running the suite would delete its
+ * contents. Never reuse the application's database here.
+ *
+ *   $env:TEST_DATABASE_URL = 'postgres://luxray:luxray@localhost:5433/luxray_test'
  *   npx jest --testPathPatterns postgres.integration
  */
-const databaseUrl = process.env.DATABASE_URL;
+const databaseUrl = process.env.TEST_DATABASE_URL;
+
+if (databaseUrl && databaseUrl === process.env.DATABASE_URL) {
+  throw new Error(
+    'TEST_DATABASE_URL must not equal DATABASE_URL: the integration suite truncates tables.',
+  );
+}
 
 const describeWithDatabase = databaseUrl ? describe : describe.skip;
 
@@ -116,6 +127,35 @@ describeWithDatabase('PostgreSQL adapters (integration)', () => {
           createdAt: Date.now(),
         }),
       ).rejects.toThrow();
+    });
+
+    it('creates an account graph atomically and rolls back on conflict', async () => {
+      await seedUser('usr_1');
+
+      await expect(
+        identity.createAccount({
+          user: { id: 'usr_2', email: 'USR_1@example.com', passwordHash: 'h', createdAt: 1 },
+          workspace: { id: 'ws_2', name: 'Orphan Check', createdAt: 1 },
+          membership: { workspaceId: 'ws_2', userId: 'usr_2', role: 'owner', createdAt: 1 },
+        }),
+      ).rejects.toBeInstanceOf(EmailAlreadyRegisteredError);
+
+      // The transaction must leave no half-created workspace behind.
+      expect(await identity.findWorkspaceById('ws_2')).toBeNull();
+      expect(await identity.findUserById('usr_2')).toBeNull();
+    });
+
+    it('creates the owner membership for a new account', async () => {
+      await identity.createAccount({
+        user: { id: 'usr_3', email: 'new@example.com', passwordHash: 'h', createdAt: 1 },
+        workspace: { id: 'ws_3', name: 'New Workspace', createdAt: 1 },
+        membership: { workspaceId: 'ws_3', userId: 'usr_3', role: 'owner', createdAt: 1 },
+      });
+
+      expect((await identity.getMembership('ws_3', 'usr_3'))?.role).toBe('owner');
+      expect((await identity.listMembershipsForUser('usr_3')).map((m) => m.workspaceId)).toEqual([
+        'ws_3',
+      ]);
     });
 
     it('returns null for a user with no membership in a workspace', async () => {

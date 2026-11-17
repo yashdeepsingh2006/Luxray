@@ -11,8 +11,8 @@ import {
 } from '../client/luxray-api-client.js';
 import type { LoginResponse, AgentPlatform, AgentArchitecture } from '@luxray/shared';
 
-const DEFAULT_API_URL = 'http://localhost:3000';
-const DEFAULT_WS_URL = 'ws://127.0.0.1:3001/v1/agent/socket';
+const DEFAULT_API_URL = 'http://localhost:4000';
+const DEFAULT_WS_URL = 'ws://127.0.0.1:4001/v1/agent/socket';
 
 const httpFetch: FetchLike = (url, init) => fetch(url, init);
 

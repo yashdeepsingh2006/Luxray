@@ -258,7 +258,7 @@ No crawling, Playwright, queues, task management, or LLM integration was perform
 | C-2 | **Fixed** | `FileAgentRepository` deleted. Mutations run against PostgreSQL and are awaited; failures reject. Verified: revoke via HTTP, kill the API, restart, re-list — the agent is still `REVOKED` with `revokedAt` preserved. |
 | H-1 | **Fixed** | The failure mode ceased to exist with the file store. Schema is applied by versioned migrations under an advisory lock; a migration failure aborts startup. |
 | H-2 | **Fixed** | Connection state is fenced in SQL: `markConnected` increments a generation; `touchHeartbeat`/`markDisconnected` require the active `connection_id`. Integration test uses two independent pools and observes each other's writes. |
-| H-3 | **Fixed** | One validated config (`config/app-config.ts`): HTTP 3000, WS 3001, path `/v1/agent/socket`, no identical ports. CLI, dashboard, `.env.example`, and `docker-compose.yml` agree. |
+| H-3 | **Fixed** | One validated config (`config/app-config.ts`): HTTP 4000, WS 4001, path `/v1/agent/socket`, no identical ports. Port 3000 is reserved for the Next.js dashboard, so the two processes can run together. CLI, dashboard, `.env.example`, and `docker-compose.yml` agree. |
 | H-4 | **Fixed** | `class-validator` DTOs + global `ValidationPipe` (`whitelist`, `forbidNonWhitelisted`). Bounded name/platform/arch/version, 4 KB metadata cap, per-workspace agent cap. E2E: `name: 123` -> 400, unknown body property -> 400. |
 | M-1 | **Fixed** | `reconcileConnectedStates()` clears `CONNECTED`/`active_connection_id` at boot, preserving `REVOKED`. Unit + integration tests. |
 | M-2 | **Fixed** | `recordHeartbeat(agentId, connectionId)` is fenced; a heartbeat from a superseded connection is rejected. Unit + integration tests. |
@@ -277,13 +277,14 @@ No crawling, Playwright, queues, task management, or LLM integration was perform
 |---|---|
 | `npx tsc --noEmit` (apps/api) | pass |
 | `npx jest` (apps/api, no database) | 7 suites, **66 tests pass**; integration suite skipped by gate |
-| `npx jest` with `DATABASE_URL` | +1 suite, **14 PostgreSQL integration tests pass** |
+| `npx jest` with `TEST_DATABASE_URL` | +1 suite, **14 PostgreSQL integration tests pass**; the suite refuses to run if `TEST_DATABASE_URL` equals `DATABASE_URL` |
 | `pnpm --filter @luxray/agent-cli build` + `test` | build pass, **12 tests pass** (incl. 6 new API-client tests) |
 | `npx tsc --noEmit` (apps/web) | pass |
 | `pnpm --filter @luxray/web build` | pass — static prerender of `/` succeeds |
 | `pnpm --filter @luxray/api build` | pass |
 | Postgres 16 + live API | **27/27 end-to-end checks pass** (auth, tenancy, validation, WS handshake, heartbeat, revocation push, reconnect denial, role gates) |
 | Restart durability | revocation survived an API restart; startup reconciliation ran |
+| Boot from `.env` only | API starts, migrates, and serves all three seeded accounts with **zero exported variables** |
 
 > Build note: `next build` fails during prerender (`Cannot read properties of null (reading 'useContext')`) if the shell exports a non-standard `NODE_ENV` such as `development`. That is the documented Next.js hazard, not a defect in this code: with `NODE_ENV` unset (or `production`) the build completes and `/` prerenders as static content. Do not export `NODE_ENV=development` in a shell used for production builds.
 
@@ -297,6 +298,18 @@ These were not in the original audit because the subsystem did not exist.
 4. **No account/workspace provisioning API or UI.** `pnpm db:seed` creates users and memberships; everything else is SQL.
 5. **Multi-replica gateway revocation is eventually consistent.** A revocation handled by replica A closes the socket it owns; a socket on replica B is rejected at its next heartbeat (`touchHeartbeat` requires `status <> 'REVOKED'`), i.e. within one heartbeat interval rather than instantly.
 6. **The WebSocket listener defaults to `127.0.0.1`.** Set `WS_HOST=0.0.0.0` to accept agents from other machines; keep it loopback when a TLS proxy runs on the same host.
+
+### 10.5 Setup defects found while verifying the documented path
+
+These were found by following the README as a new user would, not by reading code.
+
+| Defect | Impact | Fix |
+|---|---|---|
+| `.env` was documented but never loaded (no `dotenv`, no loader) | Every documented command failed with "DATABASE_URL is required" unless the caller exported each variable by hand | `config/load-env.ts` parses `.env` with `util.parseEnv`, searches `cwd` then the repository root, honours `LUXRAY_ENV_FILE`, and never overrides real environment variables. 7 tests, including UTF-8 BOM handling (PowerShell and Notepad write one) |
+| API defaulted to port 3000, which is the Next.js dashboard's port | `pnpm start:dev` and `pnpm dev` could not run at the same time; the API died with `EADDRINUSE` | API moved to **4000** (HTTP) and **4001** (WS); dashboard keeps 3000 |
+| Integration suite truncated whatever `DATABASE_URL` pointed at | Running tests against a dev or staging database deleted its users, workspaces, and agents | Suite now requires `TEST_DATABASE_URL` and throws if it equals `DATABASE_URL`; a separate `luxray_test` database is used |
+| `.env.example` shipped `NODE_ENV=development` | Reproduced a `next build` prerender crash (`reading 'useContext'`) for anyone who copied it | Line removed, with a comment explaining why |
+| No documented way to create an account | The dashboard and CLI had no usable credentials on a fresh instance | README "Creating accounts" section covering the two seed paths and role meanings |
 
 ### 10.4 Files added / removed
 

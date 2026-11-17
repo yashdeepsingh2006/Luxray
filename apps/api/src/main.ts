@@ -2,10 +2,14 @@ import { ValidationPipe, Logger } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module';
 import { CONFIG, type AppConfig } from './config/app-config';
+import { loadEnvironment } from './config/load-env';
 import { DatabaseService } from './database/database.service';
 import { AgentsWebSocketServer } from './modules/agents/gateway/agents-websocket.server';
 
 async function bootstrap(): Promise<void> {
+  // Must run before any module factory reads configuration.
+  loadEnvironment();
+
   const logger = new Logger('Bootstrap');
 
   const app = await NestFactory.create(AppModule, { bufferLogs: false });

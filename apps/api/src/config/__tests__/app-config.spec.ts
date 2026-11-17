@@ -8,8 +8,8 @@ const baseEnv = {
 describe('loadConfig', () => {
   it('applies documented defaults', () => {
     const config = loadConfig({ ...baseEnv });
-    expect(config.httpPort).toBe(3000);
-    expect(config.wsPort).toBe(3001);
+    expect(config.httpPort).toBe(4000);
+    expect(config.wsPort).toBe(4001);
     expect(config.wsPath).toBe('/v1/agent/socket');
     expect(config.jwt.ttlSeconds).toBe(3600);
   });
@@ -23,7 +23,7 @@ describe('loadConfig', () => {
   });
 
   it('rejects identical HTTP and WS ports', () => {
-    expect(() => loadConfig({ ...baseEnv, PORT: '3001' })).toThrow(/must differ/);
+    expect(() => loadConfig({ ...baseEnv, PORT: '4001' })).toThrow(/must differ/);
   });
 
   it('rejects wildcard CORS in production', () => {
@@ -38,6 +38,34 @@ describe('loadConfig', () => {
       CORS_ORIGINS: 'https://app.luxray.dev, https://staging.luxray.dev',
     });
     expect(config.corsOrigins).toEqual(['https://app.luxray.dev', 'https://staging.luxray.dev']);
+  });
+
+  it('enables registration outside production by default', () => {
+    const config = loadConfig({ ...baseEnv });
+    expect(config.allowRegistration).toBe(true);
+    expect(config.registrationLimitPerHour).toBe(10);
+  });
+
+  it('disables registration in production unless explicitly enabled', () => {
+    expect(
+      loadConfig({ ...baseEnv, NODE_ENV: 'production', CORS_ORIGINS: 'https://app.luxray.dev' })
+        .allowRegistration,
+    ).toBe(false);
+
+    expect(
+      loadConfig({
+        ...baseEnv,
+        NODE_ENV: 'production',
+        CORS_ORIGINS: 'https://app.luxray.dev',
+        ALLOW_REGISTRATION: 'true',
+      }).allowRegistration,
+    ).toBe(true);
+  });
+
+  it('rejects a non-boolean ALLOW_REGISTRATION', () => {
+    expect(() => loadConfig({ ...baseEnv, ALLOW_REGISTRATION: 'sometimes' })).toThrow(
+      /ALLOW_REGISTRATION/,
+    );
   });
 
   it('reports every problem at once', () => {
