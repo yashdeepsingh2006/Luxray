@@ -490,3 +490,210 @@ export interface ApiRelationship {
   readonly updatedAt: number;
 }
 
+/* ========================================================================== */
+/* Agent Identity, Registration, & WebSocket Protocol Contracts               */
+/* ========================================================================== */
+
+/**
+ * Derived/Stored Lifecycle Status of a Local Exploration Agent.
+ *
+ * - REGISTERED: Initial state upon registration, prior to first successful live connection.
+ * - CONNECTED: Agent currently maintains an active, authenticated WebSocket with recent heartbeats.
+ * - DISCONNECTED: Registered agent whose connection has closed or whose heartbeats timed out.
+ * - REVOKED: Terminal state. The agent's credentials have been permanently invalidated.
+ */
+export type AgentStatus = 'REGISTERED' | 'CONNECTED' | 'DISCONNECTED' | 'REVOKED';
+
+/**
+ * Operating system platform of the local agent runner.
+ */
+export type AgentPlatform = 'darwin' | 'linux' | 'win32' | 'unknown';
+
+/**
+ * Processor architecture of the local agent runner.
+ */
+export type AgentArchitecture = 'x64' | 'arm64' | 'ia32' | 'arm' | 'unknown';
+
+/**
+ * Metadata representation of the cryptographic credential issued to an agent.
+ * Raw secrets are NEVER persisted or returned past the initial registration response.
+ */
+export interface AgentCredentialMetadata {
+  /**
+   * First characters of the secret token for human-readable audit and identification.
+   */
+  readonly keyPrefix: string;
+  /**
+   * Timestamp when the credential was created.
+   */
+  readonly createdAt: number;
+  /**
+   * Optional expiration timestamp.
+   */
+  readonly expiresAt?: number;
+}
+
+/**
+ * Persistent identity record of a registered local Luxray agent device.
+ */
+export interface AgentDevice {
+  /**
+   * Unique identifier for the agent device.
+   */
+  readonly id: string;
+  /**
+   * Tenant isolation boundary: ID of the workspace that owns this agent.
+   */
+  readonly workspaceId: string;
+  /**
+   * ID of the user who registered this agent.
+   */
+  readonly userId: string;
+  /**
+   * Human-readable device label provided during registration (e.g. "Arun's MacBook M3").
+   */
+  readonly name: string;
+  /**
+   * Operating system platform.
+   */
+  readonly platform: AgentPlatform | string;
+  /**
+   * Machine architecture.
+   */
+  readonly arch: AgentArchitecture | string;
+  /**
+   * Version of the agent CLI software currently running.
+   */
+  readonly version: string;
+  /**
+   * Derived lifecycle status.
+   */
+  readonly status: AgentStatus;
+  /**
+   * Epoch timestamp when the agent was registered.
+   */
+  readonly registeredAt: number;
+  /**
+   * Epoch timestamp when the agent established its latest connection.
+   */
+  readonly lastConnectedAt?: number;
+  /**
+   * Epoch timestamp of the latest valid heartbeat received from the agent.
+   */
+  readonly lastHeartbeatAt?: number;
+  /**
+   * Epoch timestamp when the agent was revoked, if applicable.
+   */
+  readonly revokedAt?: number;
+  /**
+   * Credential audit metadata (safe to display).
+   */
+  readonly credential: AgentCredentialMetadata;
+  /**
+   * Optional audit metadata (e.g. registration IP, hostname).
+   */
+  readonly metadata?: Record<string, unknown>;
+}
+
+/**
+ * Request payload submitted to register a new agent.
+ */
+export interface RegisterAgentRequest {
+  readonly workspaceId: string;
+  readonly name: string;
+  readonly platform: AgentPlatform | string;
+  readonly arch: AgentArchitecture | string;
+  readonly version: string;
+  readonly metadata?: Record<string, unknown>;
+}
+
+/**
+ * Registration response containing the plaintext secret token.
+ * This secret token is returned EXACTLY ONCE upon successful registration.
+ */
+export interface RegisterAgentResponse {
+  readonly agent: AgentDevice;
+  /**
+   * The cryptographically secure, high-entropy secret token (e.g. "lux_agt_...").
+   * This is never stored in plaintext on the server and cannot be retrieved again.
+   */
+  readonly token: string;
+}
+
+/**
+ * WebSocket Protocol Message Types (v1)
+ */
+export type AgentProtocolMessageType =
+  | 'agent.hello'
+  | 'agent.connected'
+  | 'agent.heartbeat'
+  | 'agent.heartbeat.ack'
+  | 'agent.status'
+  | 'agent.error'
+  | 'agent.revoked';
+
+export interface BaseAgentMessage {
+  readonly type: AgentProtocolMessageType;
+  readonly version: '1.0';
+  readonly timestamp: number;
+}
+
+export interface AgentHelloMessage extends BaseAgentMessage {
+  readonly type: 'agent.hello';
+  readonly agentId: string;
+  readonly token: string;
+  readonly agentVersion: string;
+  readonly platform: string;
+  readonly arch: string;
+}
+
+export interface AgentConnectedMessage extends BaseAgentMessage {
+  readonly type: 'agent.connected';
+  readonly agentId: string;
+  readonly connectionId: string;
+  readonly heartbeatIntervalMs: number;
+}
+
+export interface AgentHeartbeatMessage extends BaseAgentMessage {
+  readonly type: 'agent.heartbeat';
+  readonly agentId: string;
+  readonly memoryUsageMb?: number;
+  readonly uptimeSeconds?: number;
+}
+
+export interface AgentHeartbeatAckMessage extends BaseAgentMessage {
+  readonly type: 'agent.heartbeat.ack';
+  readonly agentId: string;
+  readonly receivedAt: number;
+}
+
+export interface AgentStatusMessage extends BaseAgentMessage {
+  readonly type: 'agent.status';
+  readonly agentId: string;
+  readonly status: AgentStatus;
+  readonly details?: Record<string, unknown>;
+}
+
+export interface AgentErrorMessage extends BaseAgentMessage {
+  readonly type: 'agent.error';
+  readonly code: string;
+  readonly message: string;
+  readonly fatal?: boolean;
+}
+
+export interface AgentRevokedMessage extends BaseAgentMessage {
+  readonly type: 'agent.revoked';
+  readonly agentId: string;
+  readonly reason: string;
+}
+
+export type AgentProtocolMessage =
+  | AgentHelloMessage
+  | AgentConnectedMessage
+  | AgentHeartbeatMessage
+  | AgentHeartbeatAckMessage
+  | AgentStatusMessage
+  | AgentErrorMessage
+  | AgentRevokedMessage;
+
+

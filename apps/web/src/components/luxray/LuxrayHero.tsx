@@ -35,7 +35,7 @@ export function LuxrayHero({
         <div className="absolute inset-0 flex flex-col justify-between p-8 sm:p-12 lg:p-16 z-30 pointer-events-none">
           {/* Top Loading Progress Line */}
           <div className="w-full flex items-center justify-between">
-            <div className="h-[2px] w-24 sm:w-32 bg-white/20 rounded-full overflow-hidden">
+            <div className="h-0.5 w-24 sm:w-32 bg-white/20 rounded-full overflow-hidden">
               <div
                 className="h-full bg-emerald-400 transition-all duration-150 ease-out shadow-[0_0_10px_#61dca3]"
                 style={{ width: `${progress}%` }}

@@ -10,6 +10,7 @@ interface LuxrayNavProps {
 export function LuxrayNav({ onStartCapture }: LuxrayNavProps) {
   const navLinks = [
     { label: "Core Engines", href: "#engines" },
+    { label: "Agents", href: "#agents" },
     { label: "Target APIs", href: "#targets" },
     { label: "Workflows", href: "#workflows" },
     { label: "Architecture", href: "#architecture" },

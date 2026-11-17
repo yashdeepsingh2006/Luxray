@@ -6,6 +6,7 @@ import {
   LuxrayHero,
   EnginesSection,
   WorkflowsSection,
+  AgentManagementSection,
   LuxrayFooter,
   SpecInspectorModal,
 } from "@/components/luxray";
@@ -55,11 +56,13 @@ export default function Home() {
       />
 
       {/* Extended Architectural Modules & Engineering Workflows */}
-      <main className="w-full flex flex-col bg-gradient-to-b from-[#050907] via-[#08120d] to-[#040705]">
+      <main className="w-full flex flex-col bg-linear-to-b from-[#050907] via-[#08120d] to-[#040705]">
         <EnginesSection
           selectedEngineId="capture-worker"
           onInspectEngine={() => handleStartCapture()}
         />
+
+        <AgentManagementSection />
 
         <WorkflowsSection />
       </main>

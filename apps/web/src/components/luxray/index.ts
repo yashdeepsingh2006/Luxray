@@ -6,4 +6,5 @@ export { LuxrayHero } from "./LuxrayHero";
 export { EnginesSection } from "./EnginesSection";
 export { WorkflowsSection } from "./WorkflowsSection";
 export { SpecInspectorModal } from "./SpecInspectorModal";
+export { AgentManagementSection } from "./AgentManagementSection";
 export { LuxrayFooter } from "./LuxrayFooter";
