@@ -1,0 +1,53 @@
+import { ConfigurationError, loadConfig } from '../app-config';
+
+const baseEnv = {
+  DATABASE_URL: 'postgres://user:pass@localhost:5433/luxray',
+  JWT_SECRET: 'a'.repeat(48),
+} as NodeJS.ProcessEnv;
+
+describe('loadConfig', () => {
+  it('applies documented defaults', () => {
+    const config = loadConfig({ ...baseEnv });
+    expect(config.httpPort).toBe(3000);
+    expect(config.wsPort).toBe(3001);
+    expect(config.wsPath).toBe('/v1/agent/socket');
+    expect(config.jwt.ttlSeconds).toBe(3600);
+  });
+
+  it('requires DATABASE_URL', () => {
+    expect(() => loadConfig({ ...baseEnv, DATABASE_URL: '' })).toThrow(ConfigurationError);
+  });
+
+  it('requires a JWT secret with at least 32 bytes', () => {
+    expect(() => loadConfig({ ...baseEnv, JWT_SECRET: 'too-short' })).toThrow(/JWT_SECRET/);
+  });
+
+  it('rejects identical HTTP and WS ports', () => {
+    expect(() => loadConfig({ ...baseEnv, PORT: '3001' })).toThrow(/must differ/);
+  });
+
+  it('rejects wildcard CORS in production', () => {
+    expect(() =>
+      loadConfig({ ...baseEnv, NODE_ENV: 'production', CORS_ORIGINS: '*' }),
+    ).toThrow(/CORS_ORIGINS/);
+  });
+
+  it('parses an explicit origin allow-list', () => {
+    const config = loadConfig({
+      ...baseEnv,
+      CORS_ORIGINS: 'https://app.luxray.dev, https://staging.luxray.dev',
+    });
+    expect(config.corsOrigins).toEqual(['https://app.luxray.dev', 'https://staging.luxray.dev']);
+  });
+
+  it('reports every problem at once', () => {
+    try {
+      loadConfig({} as NodeJS.ProcessEnv);
+      throw new Error('expected failure');
+    } catch (err) {
+      const message = (err as Error).message;
+      expect(message).toContain('DATABASE_URL');
+      expect(message).toContain('JWT_SECRET');
+    }
+  });
+});

@@ -1,11 +1,82 @@
 "use client";
 
 import { useState } from "react";
-import type { AgentDevice, AgentStatus } from "@luxray/shared";
+import type { AgentDevice, AgentStatus, AuthWorkspaceSummary } from "@luxray/shared";
 import { BootstrapIcon } from "@/components/common/BootstrapIcon";
 import { useAgents } from "@/hooks/useAgents";
+import { useDashboardSession } from "@/lib/dashboard-session";
+import { AgentSignInCard } from "@/components/luxray/AgentSignInCard";
 
 export function AgentManagementSection() {
+  const { session, isHydrated, isSigningIn, error, signIn, signOut } = useDashboardSession();
+  const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string | null>(null);
+
+  if (!isHydrated) {
+    return null;
+  }
+
+  if (!session) {
+    return <AgentSignInCard onSignIn={signIn} isSigningIn={isSigningIn} error={error} />;
+  }
+
+  const workspaces = session.workspaces;
+  const firstWorkspace = workspaces[0];
+
+  if (!firstWorkspace) {
+    return (
+      <section id="agents" className="w-full py-16 px-4 md:px-8 max-w-7xl mx-auto border-t border-zinc-900">
+        <div className="rounded-2xl border border-zinc-800/80 bg-zinc-950/50 p-10 text-center">
+          <h2 className="text-sm font-medium text-zinc-300">No workspace available</h2>
+          <p className="text-xs text-zinc-500 mt-1">
+            Ask an administrator to add {session.user.email} to a workspace.
+          </p>
+          <button
+            type="button"
+            onClick={signOut}
+            className="mt-4 px-3.5 py-2 rounded-xl text-xs text-zinc-400 hover:text-white hover:bg-zinc-900 transition-colors cursor-pointer"
+          >
+            Sign out
+          </button>
+        </div>
+      </section>
+    );
+  }
+
+  const activeWorkspace =
+    workspaces.find((workspace) => workspace.id === selectedWorkspaceId) ?? firstWorkspace;
+
+  return (
+    <AgentManagementPanel
+      workspaceId={activeWorkspace.id}
+      activeWorkspaceId={activeWorkspace.id}
+      accessToken={session.accessToken}
+      userEmail={session.user.email}
+      workspaces={workspaces}
+      onSelectWorkspace={setSelectedWorkspaceId}
+      onSignOut={signOut}
+    />
+  );
+}
+
+interface AgentManagementPanelProps {
+  workspaceId: string;
+  activeWorkspaceId: string;
+  accessToken: string;
+  userEmail: string;
+  workspaces: readonly AuthWorkspaceSummary[];
+  onSelectWorkspace: (workspaceId: string) => void;
+  onSignOut: () => void;
+}
+
+function AgentManagementPanel({
+  workspaceId,
+  activeWorkspaceId,
+  accessToken,
+  userEmail,
+  workspaces,
+  onSelectWorkspace,
+  onSignOut,
+}: AgentManagementPanelProps) {
   const {
     agents,
     isLoading,
@@ -14,7 +85,7 @@ export function AgentManagementSection() {
     registerAgent,
     revokeAgent,
     clearLastRegistered,
-  } = useAgents();
+  } = useAgents({ workspaceId, accessToken });
 
   const [agentToRevoke, setAgentToRevoke] = useState<AgentDevice | null>(null);
   const [isRegisterOpen, setIsRegisterOpen] = useState(false);
@@ -110,7 +181,24 @@ export function AgentManagementSection() {
           </p>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
+          {workspaces.length > 1 ? (
+            <select
+              aria-label="Workspace"
+              value={activeWorkspaceId}
+              onChange={(event) => onSelectWorkspace(event.target.value)}
+              className="px-3 py-2 rounded-xl bg-zinc-900 border border-zinc-800 text-zinc-300 text-xs focus:outline-none focus:border-emerald-500"
+            >
+              {workspaces.map((workspace) => (
+                <option key={workspace.id} value={workspace.id}>
+                  {workspace.name}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <span className="font-mono text-[11px] text-zinc-500">{activeWorkspaceId}</span>
+          )}
+
           <button
             type="button"
             onClick={() => setIsRegisterOpen(true)}
@@ -119,8 +207,26 @@ export function AgentManagementSection() {
             <BootstrapIcon name="laptop" size={14} />
             <span>Connect New Agent</span>
           </button>
+
+          <button
+            type="button"
+            onClick={onSignOut}
+            title={`Signed in as ${userEmail}`}
+            className="px-3.5 py-2.5 rounded-xl border border-zinc-800 text-zinc-400 hover:text-white hover:bg-zinc-900 text-xs transition-colors cursor-pointer"
+          >
+            Sign out
+          </button>
         </div>
       </div>
+
+      {error && (
+        <div
+          role="alert"
+          className="mb-6 rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs font-mono text-rose-300"
+        >
+          {error}
+        </div>
+      )}
 
       {/* Secret Token Banner When Agent Just Registered */}
       {lastRegistered && (
@@ -198,7 +304,7 @@ export function AgentManagementSection() {
               Install the Luxray agent CLI on your local device to explore private APIs and localhost environments.
             </p>
             <div className="mt-5 inline-block font-mono text-xs bg-zinc-900 border border-zinc-800 rounded-xl px-4 py-2 text-zinc-400">
-              npx luxray-agent register --workspace ws_default
+              npx luxray-agent register --workspace {workspaceId}
             </div>
           </div>
         ) : (

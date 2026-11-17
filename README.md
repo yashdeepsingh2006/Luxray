@@ -43,6 +43,53 @@ Install Playwright Chromium browser binaries:
 pnpm --filter @luxray/capture-worker run install:browsers
 ```
 
+### Running the API and Dashboard
+
+Milestone 1 requires PostgreSQL for users, workspaces, memberships, and agents.
+A local instance is defined in `docker-compose.yml` (host port `5433`):
+
+```bash
+docker compose up -d postgres
+```
+
+Create your environment file and generate a JWT secret:
+
+```bash
+cp .env.example .env
+# then set JWT_SECRET to the output of: openssl rand -base64 48
+```
+
+Apply migrations and create a demo user/workspace (idempotent):
+
+```bash
+pnpm --filter @luxray/api db:migrate
+pnpm --filter @luxray/api db:seed
+```
+
+The seed prints the generated password for a new user; set `SEED_PASSWORD` to choose one.
+Start the services:
+
+```bash
+pnpm --filter @luxray/api start:dev   # HTTP :3000, agent WebSocket :3001
+pnpm --filter @luxray/web dev         # dashboard
+```
+
+The dashboard signs in against `POST /v1/auth/login`. The CLI registers agents
+through the same account:
+
+```bash
+npx luxray-agent register --workspace <workspace-id>
+```
+
+Tests:
+
+```bash
+pnpm --filter @luxray/api test                      # unit tests, no database required
+DATABASE_URL=postgres://luxray:luxray@localhost:5433/luxray \
+  pnpm --filter @luxray/api test                    # includes PostgreSQL integration tests
+pnpm --filter @luxray/agent-cli test
+```
+
 ### Building
 
 Build all packages:

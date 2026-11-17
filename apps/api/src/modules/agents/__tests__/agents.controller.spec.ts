@@ -1,161 +1,233 @@
-import { UnauthorizedException, ForbiddenException } from '@nestjs/common';
+import 'reflect-metadata';
+import type { ExecutionContext } from '@nestjs/common';
+import { ForbiddenException, UnauthorizedException } from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
+import type { WorkspaceRole } from '@luxray/shared';
 import { AgentsController } from '../controllers/agents.controller';
 import { AgentsService } from '../services/agents.service';
 import { AgentCryptoService } from '../services/agent-crypto.service';
 import { InMemoryAgentRepository } from '../storage/in-memory-agent.repository';
-import { TenantAuthGuard } from '../guards/tenant-auth.guard';
+import { InMemoryIdentityRepository } from '../../identity/in-memory-identity.repository';
+import { JwtService } from '../../identity/jwt.service';
+import { WorkspaceAccessGuard } from '../../identity/workspace-access.guard';
+import { MIN_ROLE_KEY } from '../../identity/min-role.decorator';
+import type { AuthenticatedPrincipal } from '../../identity/domain';
+import { testConfig, testJwtConfig } from '../../../test-support/test-config';
 
-describe('AgentsController & TenantAuthGuard', () => {
-  let controller: AgentsController;
-  let service: AgentsService;
-  let guard: TenantAuthGuard;
+const WORKSPACE = 'ws_alpha';
+const OTHER_WORKSPACE = 'ws_victim';
+const USER = 'usr_alpha';
 
-  beforeEach(() => {
-    const repo = new InMemoryAgentRepository();
-    const cryptoService = new AgentCryptoService();
-    service = new AgentsService(repo, cryptoService);
-    controller = new AgentsController(service);
-    guard = new TenantAuthGuard();
-  });
+interface RequestStub {
+  params: Record<string, string>;
+  headers: Record<string, string | undefined>;
+  principal?: AuthenticatedPrincipal;
+}
 
-  function createMockExecutionContext(
-    method: string,
-    path: string,
-    params: Record<string, string>,
-    headers: Record<string, string>,
-  ) {
-    const req: any = {
-      method,
-      path,
-      params,
-      headers,
-    };
-    return {
-      switchToHttp: () => ({
-        getRequest: () => req,
-      }),
-    } as any;
+function createContext(
+  req: RequestStub,
+  minRole?: WorkspaceRole,
+): ExecutionContext {
+  const handler = function handlerStub(): void {};
+  if (minRole) {
+    Reflect.defineMetadata(MIN_ROLE_KEY, minRole, handler);
   }
 
-  describe('TenantAuthGuard Authorization', () => {
-    it('should reject unauthenticated requests with 401 Unauthorized', () => {
-      const ctx = createMockExecutionContext(
-        'GET',
-        '/v1/workspaces/ws_alpha/agents',
-        { workspaceId: 'ws_alpha' },
-        {},
-      );
+  return {
+    switchToHttp: () => ({ getRequest: () => req }),
+    getHandler: () => handler,
+    getClass: () => class ControllerStub {},
+  } as unknown as ExecutionContext;
+}
 
-      expect(() => guard.canActivate(ctx)).toThrow(UnauthorizedException);
+function bearer(token: string): Record<string, string> {
+  return { authorization: `Bearer ${token}` };
+}
+
+describe('WorkspaceAccessGuard', () => {
+  let identity: InMemoryIdentityRepository;
+  let jwt: JwtService;
+  let guard: WorkspaceAccessGuard;
+
+  beforeEach(async () => {
+    identity = new InMemoryIdentityRepository();
+    jwt = new JwtService(testJwtConfig());
+    guard = new WorkspaceAccessGuard(jwt, new Reflector(), identity);
+
+    await identity.createUser({
+      id: USER,
+      email: 'alpha@example.com',
+      passwordHash: 'irrelevant',
+      createdAt: Date.now(),
     });
-
-    it('should reject cross-tenant access with 403 Forbidden', () => {
-      // User belongs only to ws_beta, attempting to access ws_alpha
-      const ctx = createMockExecutionContext(
-        'GET',
-        '/v1/workspaces/ws_alpha/agents',
-        { workspaceId: 'ws_alpha' },
-        {
-          'x-user-id': 'usr_intruder',
-          'x-user-workspaces': 'ws_beta,ws_gamma',
-        },
-      );
-
-      expect(() => guard.canActivate(ctx)).toThrow(ForbiddenException);
+    await identity.createWorkspace({
+      id: WORKSPACE,
+      name: 'Alpha',
+      createdAt: Date.now(),
     });
-
-    it('should reject viewer role from registering an agent (403 Forbidden)', () => {
-      const ctx = createMockExecutionContext(
-        'POST',
-        '/v1/workspaces/ws_alpha/agents/register',
-        { workspaceId: 'ws_alpha' },
-        {
-          'x-user-id': 'usr_viewer',
-          'x-user-workspaces': 'ws_alpha',
-          'x-user-role': 'viewer',
-        },
-      );
-
-      expect(() => guard.canActivate(ctx)).toThrow(ForbiddenException);
-    });
-
-    it('should reject viewer role from revoking an agent (403 Forbidden)', () => {
-      const ctx = createMockExecutionContext(
-        'DELETE',
-        '/v1/workspaces/ws_alpha/agents/agent_123',
-        { workspaceId: 'ws_alpha', agentId: 'agent_123' },
-        {
-          'x-user-id': 'usr_viewer',
-          'x-user-workspaces': 'ws_alpha',
-          'x-user-role': 'viewer',
-        },
-      );
-
-      expect(() => guard.canActivate(ctx)).toThrow(ForbiddenException);
-    });
-
-    it('should allow admin role to register and revoke agents', () => {
-      const ctxPost = createMockExecutionContext(
-        'POST',
-        '/v1/workspaces/ws_alpha/agents/register',
-        { workspaceId: 'ws_alpha' },
-        {
-          'x-user-id': 'usr_admin',
-          'x-user-workspaces': 'ws_alpha',
-          'x-user-role': 'admin',
-        },
-      );
-      expect(guard.canActivate(ctxPost)).toBe(true);
-
-      const ctxDelete = createMockExecutionContext(
-        'DELETE',
-        '/v1/workspaces/ws_alpha/agents/agent_123',
-        { workspaceId: 'ws_alpha', agentId: 'agent_123' },
-        {
-          'x-user-id': 'usr_admin',
-          'x-user-workspaces': 'ws_alpha',
-          'x-user-role': 'admin',
-        },
-      );
-      expect(guard.canActivate(ctxDelete)).toBe(true);
+    await identity.createWorkspace({
+      id: OTHER_WORKSPACE,
+      name: 'Victim',
+      createdAt: Date.now(),
     });
   });
 
-  describe('Controller Operations', () => {
-    it('should register and rotate credentials through controller', async () => {
-      const mockReq: any = {
-        headers: { 'x-user-id': 'usr_admin' },
-        user: { id: 'usr_admin', role: 'admin', workspaceId: 'ws_test' },
-      };
-
-      const reg = await controller.register(
-        'ws_test',
-        {
-          name: 'Controller Device',
-          platform: 'darwin',
-          arch: 'arm64',
-          version: '0.1.0',
-        },
-        mockReq,
-      );
-
-      expect(reg.agent.id).toBeDefined();
-      expect(reg.token).toBeDefined();
-
-      // Rotate credentials
-      const rotated = await controller.rotateCredentials('ws_test', reg.agent.id, mockReq);
-      expect(rotated.agent.id).toBe(reg.agent.id);
-      expect(rotated.token).toBeDefined();
-      expect(rotated.token).not.toBe(reg.token);
-
-      // Verify listing returns agent
-      const list = await controller.list('ws_test');
-      expect(list.agents.length).toBe(1);
-      expect(list.agents[0]?.id).toBe(reg.agent.id);
-
-      // Revoke agent
-      const revoked = await controller.revoke('ws_test', reg.agent.id, mockReq);
-      expect(revoked.agent.status).toBe('REVOKED');
+  async function grant(role: WorkspaceRole): Promise<void> {
+    await identity.addMembership({
+      workspaceId: WORKSPACE,
+      userId: USER,
+      role,
+      createdAt: Date.now(),
     });
+  }
+
+  it('rejects a request with no bearer token', async () => {
+    const ctx = createContext({ params: { workspaceId: WORKSPACE }, headers: {} });
+    await expect(guard.canActivate(ctx)).rejects.toThrow(UnauthorizedException);
+  });
+
+  it('rejects a junk bearer token', async () => {
+    const ctx = createContext({
+      params: { workspaceId: WORKSPACE },
+      headers: bearer('literally-anything'),
+    });
+    await expect(guard.canActivate(ctx)).rejects.toThrow(UnauthorizedException);
+  });
+
+  it('rejects a token signed with a foreign secret', async () => {
+    const attacker = new JwtService(testJwtConfig({ secret: 'x'.repeat(48) }));
+    const ctx = createContext({
+      params: { workspaceId: WORKSPACE },
+      headers: bearer(attacker.sign({ id: USER, email: 'alpha@example.com' })),
+    });
+    await expect(guard.canActivate(ctx)).rejects.toThrow(UnauthorizedException);
+  });
+
+  // Regression for audit finding C-1: headers must never assert identity or role.
+  it('ignores spoofed x-user-id and x-user-role headers', async () => {
+    const ctx = createContext({
+      params: { workspaceId: OTHER_WORKSPACE },
+      headers: {
+        'x-user-id': 'total-stranger',
+        'x-user-role': 'owner',
+        'x-user-workspaces': OTHER_WORKSPACE,
+      },
+    });
+    await expect(guard.canActivate(ctx)).rejects.toThrow(UnauthorizedException);
+  });
+
+  it('denies a valid token for a workspace the user does not belong to', async () => {
+    await grant('owner');
+    const ctx = createContext({
+      params: { workspaceId: OTHER_WORKSPACE },
+      headers: bearer(jwt.sign({ id: USER, email: 'alpha@example.com' })),
+    });
+    await expect(guard.canActivate(ctx)).rejects.toThrow(ForbiddenException);
+  });
+
+  it('denies a workspace member whose role is below the requirement', async () => {
+    await grant('viewer');
+    const ctx = createContext(
+      {
+        params: { workspaceId: WORKSPACE },
+        headers: bearer(jwt.sign({ id: USER, email: 'alpha@example.com' })),
+      },
+      'admin',
+    );
+    await expect(guard.canActivate(ctx)).rejects.toThrow(ForbiddenException);
+  });
+
+  it('admits a member at the required role and exposes the resolved principal', async () => {
+    await grant('member');
+    const req: RequestStub = {
+      params: { workspaceId: WORKSPACE },
+      headers: bearer(jwt.sign({ id: USER, email: 'alpha@example.com' })),
+    };
+
+    await expect(guard.canActivate(createContext(req, 'member'))).resolves.toBe(true);
+    expect(req.principal).toEqual({
+      id: USER,
+      email: 'alpha@example.com',
+      workspaceId: WORKSPACE,
+      role: 'member',
+    });
+  });
+
+  it('admits an admin through an admin gate and a viewer through the default gate', async () => {
+    await grant('admin');
+    const token = jwt.sign({ id: USER, email: 'alpha@example.com' });
+    await expect(
+      guard.canActivate(createContext({ params: { workspaceId: WORKSPACE }, headers: bearer(token) }, 'admin')),
+    ).resolves.toBe(true);
+
+    await identity.addMembership({
+      workspaceId: OTHER_WORKSPACE,
+      userId: USER,
+      role: 'viewer',
+      createdAt: Date.now(),
+    });
+    await expect(
+      guard.canActivate(createContext({ params: { workspaceId: OTHER_WORKSPACE }, headers: bearer(token) })),
+    ).resolves.toBe(true);
+  });
+
+  it('denies a token whose subject has no membership anywhere in the target workspace', async () => {
+    const ctx = createContext({
+      params: { workspaceId: WORKSPACE },
+      headers: bearer(jwt.sign({ id: 'usr_deleted', email: 'gone@example.com' })),
+    });
+    await expect(guard.canActivate(ctx)).rejects.toThrow(ForbiddenException);
+  });
+});
+
+describe('AgentsController', () => {
+  let controller: AgentsController;
+  let service: AgentsService;
+  let repository: InMemoryAgentRepository;
+
+  beforeEach(() => {
+    repository = new InMemoryAgentRepository();
+    service = new AgentsService(repository, new AgentCryptoService(), testConfig());
+    controller = new AgentsController(service);
+  });
+
+  function principal(role: WorkspaceRole): AuthenticatedPrincipal {
+    return { id: USER, email: 'alpha@example.com', workspaceId: WORKSPACE, role };
+  }
+
+  it('registers into the path workspace and attributes it to the token subject', async () => {
+    const response = await controller.register(
+      WORKSPACE,
+      { name: 'Laptop', platform: 'linux', arch: 'x64', version: '0.1.0' },
+      principal('member'),
+    );
+
+    expect(response.agent.workspaceId).toBe(WORKSPACE);
+    expect(response.agent.userId).toBe(USER);
+    expect(response.token).toMatch(/^lux_agt_/);
+  });
+
+  it('lists only the requested workspace', async () => {
+    await service.registerAgent(
+      { workspaceId: WORKSPACE, name: 'mine', platform: 'linux', arch: 'x64', version: '1.0.0' },
+      USER,
+    );
+    await service.registerAgent(
+      { workspaceId: 'ws_other', name: 'theirs', platform: 'linux', arch: 'x64', version: '1.0.0' },
+      USER,
+    );
+
+    const { agents } = await controller.list(WORKSPACE);
+    expect(agents.map((agent) => agent.name)).toEqual(['mine']);
+  });
+
+  it('revokes an agent in the workspace', async () => {
+    const { agent } = await service.registerAgent(
+      { workspaceId: WORKSPACE, name: 'Laptop', platform: 'linux', arch: 'x64', version: '1.0.0' },
+      USER,
+    );
+
+    const response = await controller.revoke(WORKSPACE, agent.id, principal('admin'));
+    expect(response.agent.status).toBe('REVOKED');
   });
 });

@@ -1,16 +1,49 @@
+import { ValidationPipe, Logger } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module';
+import { CONFIG, type AppConfig } from './config/app-config';
+import { DatabaseService } from './database/database.service';
 import { AgentsWebSocketServer } from './modules/agents/gateway/agents-websocket.server';
 
-async function bootstrap() {
-  const app = await NestFactory.create(AppModule);
-  app.enableCors({ origin: '*' });
+async function bootstrap(): Promise<void> {
+  const logger = new Logger('Bootstrap');
 
-  const wsServer = app.get(AgentsWebSocketServer);
-  const httpServer = app.getHttpServer();
-  wsServer.attachToServer(httpServer, '/v1/agent/socket');
+  const app = await NestFactory.create(AppModule, { bufferLogs: false });
+  const config = app.get<AppConfig>(CONFIG);
 
-  const port = process.env.PORT ?? 3001;
-  await app.listen(port);
+  app.useGlobalPipes(
+    new ValidationPipe({
+      whitelist: true,
+      forbidNonWhitelisted: true,
+      transform: false,
+    }),
+  );
+
+  app.enableCors({
+    origin: config.corsOrigins.includes('*') ? true : [...config.corsOrigins],
+    credentials: true,
+    allowedHeaders: ['Authorization', 'Content-Type'],
+    methods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
+  });
+
+  app.enableShutdownHooks();
+
+  // Fail closed: never serve traffic against an unknown or partial schema.
+  const database = app.get(DatabaseService);
+  await database.migrate();
+  await database.ping();
+
+  await app.init();
+  await app.listen(config.httpPort);
+  logger.log(`HTTP API listening on http://localhost:${config.httpPort}`);
+
+  const gateway = app.get(AgentsWebSocketServer);
+  await gateway.listen(config.wsPort, config.wsHost, config.wsPath);
 }
-bootstrap();
+
+bootstrap().catch((err: unknown) => {
+  const logger = new Logger('Bootstrap');
+  logger.error(`Fatal startup error: ${(err as Error).message}`);
+  if (err instanceof Error && err.stack) logger.error(err.stack);
+  process.exit(1);
+});

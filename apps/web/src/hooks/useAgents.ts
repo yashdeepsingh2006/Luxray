@@ -1,16 +1,46 @@
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
-import type { AgentDevice, RegisterAgentResponse } from "@luxray/shared";
+import { useCallback, useEffect, useState } from "react";
+import type {
+  AgentDevice,
+  RegisterAgentResponse,
+} from "@luxray/shared";
 
 interface UseAgentsOptions {
-  workspaceId?: string;
+  /** Workspace selected by the authenticated dashboard session. */
+  workspaceId?: string | null;
+  /** Access token issued by `POST /v1/auth/login`. */
+  accessToken?: string | null;
   apiUrl?: string;
   pollingIntervalMs?: number;
 }
 
+/**
+ * Error carrying the HTTP status so callers can distinguish "signed out"
+ * (401/403) from a transient failure.
+ */
+export class ApiRequestError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = "ApiRequestError";
+  }
+}
+
+async function readErrorDetail(res: Response): Promise<string> {
+  try {
+    const body = await res.text();
+    return body.trim();
+  } catch {
+    return "";
+  }
+}
+
 export function useAgents({
-  workspaceId = "ws_default",
+  workspaceId = null,
+  accessToken = null,
   apiUrl = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3000",
   pollingIntervalMs = 5000,
 }: UseAgentsOptions = {}) {
@@ -22,109 +52,138 @@ export function useAgents({
     token: string;
   } | null>(null);
 
-  const fetchAgents = useCallback(async () => {
-    try {
-      const res = await fetch(`${apiUrl}/v1/workspaces/${workspaceId}/agents`, {
+  const isAuthenticated = Boolean(workspaceId && accessToken);
+
+  /**
+   * Single choke point for authenticated requests. Every call carries the
+   * bearer token; no request ever asserts identity through a header.
+   */
+  const authorizedFetch = useCallback(
+    async (path: string, init: RequestInit = {}): Promise<Response> => {
+      if (!accessToken) {
+        throw new ApiRequestError(401, "Authentication required.");
+      }
+
+      const res = await fetch(`${apiUrl}${path}`, {
+        ...init,
         headers: {
-          'x-user-id': 'usr_dashboard',
-          'x-user-role': 'admin',
+          ...(init.headers ?? {}),
+          Authorization: `Bearer ${accessToken}`,
         },
       });
+
       if (!res.ok) {
-        throw new Error(`Failed to fetch agents (${res.status})`);
+        const detail = await readErrorDetail(res);
+        throw new ApiRequestError(
+          res.status,
+          `Request failed (${res.status})${detail ? `: ${detail}` : ""}`,
+        );
       }
+
+      return res;
+    },
+    [accessToken, apiUrl],
+  );
+
+  const fetchAgents = useCallback(async () => {
+    if (!workspaceId || !accessToken) {
+      setAgents([]);
+      setIsLoading(false);
+      return;
+    }
+
+    try {
+      const res = await authorizedFetch(
+        `/v1/workspaces/${encodeURIComponent(workspaceId)}/agents`,
+      );
       const data = await res.json();
       const list: AgentDevice[] = Array.isArray(data) ? data : data.agents || [];
       setAgents(list);
       setError(null);
-    } catch (err: any) {
-      // In offline/mock mode if api isn't active yet, provide initial seed data
-      setError(err.message);
+    } catch (err) {
+      setAgents([]);
+      setError((err as Error).message);
     } finally {
       setIsLoading(false);
     }
-  }, [apiUrl, workspaceId]);
+  }, [accessToken, authorizedFetch, workspaceId]);
 
   const registerAgent = useCallback(
     async (name: string, platform = "darwin", arch = "arm64") => {
+      if (!workspaceId) {
+        throw new ApiRequestError(401, "Select a workspace first.");
+      }
+
       setIsLoading(true);
       setError(null);
       try {
-        const res = await fetch(`${apiUrl}/v1/workspaces/${workspaceId}/agents/register`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "x-user-id": "usr_dashboard",
-            "x-user-role": "admin",
+        const res = await authorizedFetch(
+          `/v1/workspaces/${encodeURIComponent(workspaceId)}/agents/register`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            // workspaceId is part of the authorized URL, never the body.
+            body: JSON.stringify({ name, platform, arch, version: "0.1.0" }),
           },
-          body: JSON.stringify({
-            workspaceId,
-            name,
-            platform,
-            arch,
-            version: "0.1.0",
-          }),
-        });
-
-        if (!res.ok) {
-          throw new Error(`Registration failed (${res.status})`);
-        }
+        );
 
         const data: RegisterAgentResponse = await res.json();
         setLastRegistered(data);
         await fetchAgents();
         return data;
-      } catch (err: any) {
-        setError(err.message);
+      } catch (err) {
+        setError((err as Error).message);
         throw err;
       } finally {
         setIsLoading(false);
       }
     },
-    [apiUrl, workspaceId, fetchAgents],
+    [authorizedFetch, fetchAgents, workspaceId],
   );
 
   const revokeAgent = useCallback(
     async (agentId: string) => {
+      if (!workspaceId) {
+        throw new ApiRequestError(401, "Select a workspace first.");
+      }
+
       try {
-        const res = await fetch(
-          `${apiUrl}/v1/workspaces/${workspaceId}/agents/${agentId}`,
-          {
-            method: "DELETE",
-            headers: {
-              "x-user-id": "usr_dashboard",
-              "x-user-role": "admin",
-            },
-          },
+        await authorizedFetch(
+          `/v1/workspaces/${encodeURIComponent(workspaceId)}/agents/${encodeURIComponent(agentId)}`,
+          { method: "DELETE" },
         );
-
-        if (!res.ok) {
-          throw new Error(`Failed to revoke agent (${res.status})`);
-        }
-
         await fetchAgents();
         return true;
-      } catch (err: any) {
-        setError(err.message);
+      } catch (err) {
+        setError((err as Error).message);
         throw err;
       }
     },
-    [apiUrl, workspaceId, fetchAgents],
+    [authorizedFetch, fetchAgents, workspaceId],
   );
 
   useEffect(() => {
-    fetchAgents();
+    if (!isAuthenticated) {
+      setAgents([]);
+      setIsLoading(false);
+      return;
+    }
+
+    void fetchAgents();
 
     if (pollingIntervalMs > 0) {
-      const interval = setInterval(fetchAgents, pollingIntervalMs);
+      const interval = setInterval(() => {
+        void fetchAgents();
+      }, pollingIntervalMs);
       return () => clearInterval(interval);
     }
-  }, [fetchAgents, pollingIntervalMs]);
+  }, [fetchAgents, isAuthenticated, pollingIntervalMs]);
 
   return {
     agents,
     isLoading,
     error,
+    isAuthenticated,
     lastRegistered,
     fetchAgents,
     registerAgent,

@@ -1,0 +1,151 @@
+/**
+ * Centralized, validated application configuration.
+ *
+ * Every value the API needs at runtime is resolved here once, at startup, and
+ * injected as a frozen object. Configuration errors fail fast and loudly rather
+ * than surfacing as confusing runtime behaviour (the previous default sprawl
+ * between ports 3000/3001 is exactly the class of bug this prevents).
+ */
+
+export interface JwtConfig {
+  readonly secret: string;
+  readonly ttlSeconds: number;
+  readonly issuer: string;
+  readonly audience: string;
+}
+
+export interface AppConfig {
+  readonly httpPort: number;
+  readonly wsHost: string;
+  readonly wsPort: number;
+  readonly wsPath: string;
+  readonly corsOrigins: readonly string[];
+  readonly databaseUrl: string;
+  readonly jwt: JwtConfig;
+  readonly maxAgentsPerWorkspace: number;
+  readonly heartbeatTimeoutMs: number;
+  readonly isProduction: boolean;
+}
+
+export const CONFIG = Symbol('APP_CONFIG');
+
+const MIN_JWT_SECRET_BYTES = 32;
+
+export class ConfigurationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ConfigurationError';
+  }
+}
+
+function parsePositiveInt(
+  value: string | undefined,
+  fallback: number,
+  name: string,
+  errors: string[],
+): number {
+  if (value === undefined || value.trim() === '') return fallback;
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed <= 0 || parsed > 65535) {
+    errors.push(`${name} must be an integer between 1 and 65535 (received "${value}").`);
+    return fallback;
+  }
+  return parsed;
+}
+
+function parseOrigins(value: string | undefined, isProduction: boolean, errors: string[]): string[] {
+  if (!value || value.trim() === '') {
+    if (isProduction) {
+      errors.push('CORS_ORIGINS is required in production. Wildcard origins are not permitted.');
+      return [];
+    }
+    return ['http://localhost:3000'];
+  }
+
+  const origins = value
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+
+  if (origins.includes('*')) {
+    if (isProduction) {
+      errors.push('CORS_ORIGINS must not contain "*" in production.');
+    }
+    return ['*'];
+  }
+
+  return origins;
+}
+
+/**
+ * Loads and validates configuration from an environment bag.
+ * Throws {@link ConfigurationError} listing every problem found.
+ */
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
+  const errors: string[] = [];
+  const isProduction = env.NODE_ENV === 'production';
+
+  const httpPort = parsePositiveInt(env.HTTP_PORT ?? env.PORT, 3000, 'HTTP_PORT', errors);
+  const wsPort = parsePositiveInt(env.WS_PORT, 3001, 'WS_PORT', errors);
+
+  if (httpPort === wsPort) {
+    errors.push(
+      `HTTP_PORT and WS_PORT must differ (both resolved to ${httpPort}); the gateway and API are separate listeners.`,
+    );
+  }
+
+  const databaseUrl = env.DATABASE_URL?.trim() ?? '';
+  if (!databaseUrl) {
+    errors.push('DATABASE_URL is required.');
+  }
+
+  const jwtSecret = env.JWT_SECRET ?? '';
+  if (Buffer.byteLength(jwtSecret, 'utf8') < MIN_JWT_SECRET_BYTES) {
+    errors.push(
+      `JWT_SECRET must be at least ${MIN_JWT_SECRET_BYTES} bytes of entropy (received ${Buffer.byteLength(
+        jwtSecret,
+        'utf8',
+      )} bytes). Generate one with: openssl rand -base64 48`,
+    );
+  }
+
+  const corsOrigins = parseOrigins(env.CORS_ORIGINS, isProduction, errors);
+
+  const maxAgentsPerWorkspace = parsePositiveInt(
+    env.MAX_AGENTS_PER_WORKSPACE,
+    100,
+    'MAX_AGENTS_PER_WORKSPACE',
+    errors,
+  );
+
+  const heartbeatTimeoutMs = parsePositiveInt(
+    env.HEARTBEAT_TIMEOUT_MS,
+    30000,
+    'HEARTBEAT_TIMEOUT_MS',
+    errors,
+  );
+
+  const jwtTtlSeconds = parsePositiveInt(env.JWT_TTL_SECONDS, 3600, 'JWT_TTL_SECONDS', errors);
+
+  if (errors.length > 0) {
+    throw new ConfigurationError(`Invalid configuration:\n  - ${errors.join('\n  - ')}`);
+  }
+
+  return Object.freeze({
+    httpPort,
+    wsHost: env.WS_HOST?.trim() || '127.0.0.1',
+    wsPort,
+    wsPath: env.WS_PATH?.trim() || '/v1/agent/socket',
+    corsOrigins: Object.freeze(corsOrigins),
+    databaseUrl,
+    jwt: Object.freeze({
+      secret: jwtSecret,
+      ttlSeconds: jwtTtlSeconds,
+      issuer: env.JWT_ISSUER?.trim() || 'luxray-api',
+      audience: env.JWT_AUDIENCE?.trim() || 'luxray-dashboard',
+    }),
+    maxAgentsPerWorkspace,
+    heartbeatTimeoutMs,
+    isProduction,
+  });
+}

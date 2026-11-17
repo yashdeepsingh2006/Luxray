@@ -1,0 +1,29 @@
+import type { AppConfig, JwtConfig } from '../config/app-config';
+
+export const TEST_JWT_SECRET = 'test-secret-that-is-at-least-32-bytes-long!';
+
+export function testJwtConfig(overrides: Partial<JwtConfig> = {}): JwtConfig {
+  return {
+    secret: TEST_JWT_SECRET,
+    ttlSeconds: 3600,
+    issuer: 'luxray-api',
+    audience: 'luxray-dashboard',
+    ...overrides,
+  };
+}
+
+export function testConfig(overrides: Partial<AppConfig> = {}): AppConfig {
+  return {
+    httpPort: 3000,
+    wsHost: '127.0.0.1',
+    wsPort: 3001,
+    wsPath: '/v1/agent/socket',
+    corsOrigins: ['http://localhost:3000'],
+    databaseUrl: 'postgres://test',
+    jwt: testJwtConfig(),
+    maxAgentsPerWorkspace: 100,
+    heartbeatTimeoutMs: 30_000,
+    isProduction: false,
+    ...overrides,
+  };
+}

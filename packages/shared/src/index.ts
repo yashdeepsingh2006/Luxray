@@ -697,3 +697,37 @@ export type AgentProtocolMessage =
   | AgentRevokedMessage;
 
 
+
+/* ========================================================================== */
+/* Identity & Access Contracts                                                */
+/* ========================================================================== */
+
+/**
+ * Role of a user inside a workspace. Ordered by increasing privilege:
+ * viewer < member < admin < owner.
+ */
+export type WorkspaceRole = 'owner' | 'admin' | 'member' | 'viewer';
+
+export interface AuthUser {
+  readonly id: string;
+  readonly email: string;
+}
+
+export interface AuthWorkspaceSummary {
+  readonly id: string;
+  readonly name: string;
+  readonly role: WorkspaceRole;
+}
+
+export interface LoginRequest {
+  readonly email: string;
+  readonly password: string;
+}
+
+export interface LoginResponse {
+  readonly accessToken: string;
+  /** Epoch milliseconds at which the access token expires. */
+  readonly expiresAt: number;
+  readonly user: AuthUser;
+  readonly workspaces: readonly AuthWorkspaceSummary[];
+}

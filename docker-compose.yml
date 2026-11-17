@@ -1,0 +1,22 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: luxray-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: luxray
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-luxray}
+      POSTGRES_DB: luxray
+    ports:
+      # 5433 on the host so a locally installed PostgreSQL on 5432 is untouched.
+      - "${POSTGRES_PORT:-5433}:5432"
+    volumes:
+      - luxray-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U luxray -d luxray"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  luxray-postgres-data:

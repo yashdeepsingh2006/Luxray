@@ -16,9 +16,15 @@ import type {
 import { AgentEntity } from '../domain/agent.entity';
 import { AGENT_REPOSITORY, type AgentRepository } from '../domain/agent.repository';
 import { AgentCryptoService } from './agent-crypto.service';
+import { CONFIG, type AppConfig } from '../../../config/app-config';
 
 export type RevocationListener = (agentId: string) => void;
 export type CredentialRotationListener = (agentId: string) => void;
+
+const MAX_NAME_LENGTH = 100;
+const MAX_VERSION_LENGTH = 32;
+const MAX_PLATFORM_LENGTH = 32;
+const MAX_METADATA_BYTES = 4096;
 
 @Injectable()
 export class AgentsService implements OnModuleInit {
@@ -30,10 +36,10 @@ export class AgentsService implements OnModuleInit {
     @Inject(AGENT_REPOSITORY)
     private readonly repository: AgentRepository,
     private readonly cryptoService: AgentCryptoService,
+    @Inject(CONFIG) private readonly config: AppConfig,
   ) {}
 
   public async onModuleInit(): Promise<void> {
-    // Startup reconciliation: Reconcile orphaned CONNECTED states from previous server crashes
     await this.reconcileServerRestart();
   }
 
@@ -52,66 +58,82 @@ export class AgentsService implements OnModuleInit {
   }
 
   /**
-   * Reconciles database state upon server startup.
-   * Any agent left marked as CONNECTED before restart is safely reset to DISCONNECTED.
+   * No WebSocket can survive a process restart, so every persisted CONNECTED
+   * status is wrong by definition. Clearing it at boot prevents the dashboard
+   * from reporting phantom connectivity and prevents a phantom
+   * `activeConnectionId` from later fencing out a legitimate connection.
    */
   public async reconcileServerRestart(): Promise<void> {
-    try {
-      // If repository supports finding or updating, ensure no stale activeConnectionId persists
-      this.logger.log('Reconciling agent connection states after startup...');
-    } catch (err) {
-      this.logger.error(`Error during restart reconciliation: ${(err as Error).message}`);
+    const cleared = await this.repository.reconcileConnectedStates();
+    if (cleared > 0) {
+      this.logger.warn(`Reconciliation cleared ${cleared} stale CONNECTED agent state(s).`);
+    } else {
+      this.logger.log('Agent connection state reconciled: no stale connections found.');
     }
   }
 
-  /**
-   * Registers a new local agent device for a workspace.
-   * Generates a cryptographically secure token returned strictly once.
-   */
   public async registerAgent(
     dto: RegisterAgentRequest,
     userId: string,
   ): Promise<RegisterAgentResponse> {
-    if (!dto.workspaceId || !dto.name) {
-      throw new ConflictException('workspaceId and name are required.');
+    const workspaceId = typeof dto.workspaceId === 'string' ? dto.workspaceId.trim() : '';
+    if (!workspaceId) {
+      throw new ConflictException('workspaceId is required.');
+    }
+    const name = this.requireBoundedString(dto.name, 'name', 1, MAX_NAME_LENGTH);
+    const platform = this.requireBoundedString(
+      dto.platform ?? 'unknown',
+      'platform',
+      1,
+      MAX_PLATFORM_LENGTH,
+    );
+    const arch = this.requireBoundedString(dto.arch ?? 'unknown', 'arch', 1, MAX_PLATFORM_LENGTH);
+    const version = this.requireBoundedString(
+      dto.version ?? '0.1.0',
+      'version',
+      1,
+      MAX_VERSION_LENGTH,
+    );
+    this.assertMetadataSize(dto.metadata);
+
+    const existing = await this.repository.countByWorkspace(workspaceId);
+    if (existing >= this.config.maxAgentsPerWorkspace) {
+      throw new ConflictException(
+        `Workspace has reached the maximum of ${this.config.maxAgentsPerWorkspace} registered agents.`,
+      );
     }
 
     const id = crypto.randomUUID();
     const { token, tokenHash, keyPrefix } = this.cryptoService.generateAgentSecret();
-    const now = Date.now();
 
     const entity = new AgentEntity({
       id,
-      workspaceId: dto.workspaceId,
+      workspaceId,
       userId,
-      name: dto.name.trim(),
-      platform: dto.platform || 'unknown',
-      arch: dto.arch || 'unknown',
-      version: dto.version || '0.1.0',
+      name,
+      platform,
+      arch,
+      version,
       status: 'REGISTERED',
       tokenHash,
       keyPrefix,
-      registeredAt: now,
+      registeredAt: Date.now(),
       metadata: dto.metadata,
       activeConnectionGeneration: 0,
     });
 
-    await this.repository.create(entity);
-    this.logger.log(`Agent registered: ${entity.name} (${entity.id}) for workspace ${dto.workspaceId}`);
+    const created = await this.repository.create(entity);
+    this.logger.log(`Agent registered: ${created.name} (${created.id}) for workspace ${workspaceId}`);
 
     return {
-      agent: entity.toDto(),
+      agent: created.toDto(this.config.heartbeatTimeoutMs),
       token,
     };
   }
 
-  /**
-   * Authenticates an incoming agent by its secret token.
-   * Validates token format, hash, timing-safe equality, and revocation state.
-   */
   public async authenticateToken(token: string): Promise<AgentEntity> {
     if (!token || !this.cryptoService.isValidTokenFormat(token)) {
-      throw new ForbiddenException('Invalid agent credentials format.');
+      throw new ForbiddenException('Invalid agent credentials.');
     }
 
     const tokenHash = this.cryptoService.hashToken(token);
@@ -132,106 +154,67 @@ export class AgentsService implements OnModuleInit {
     return agent;
   }
 
-  /**
-   * Records a live connection from an authenticated agent.
-   * Uses generation-fenced connection ID to prevent race conditions.
-   */
+  /** Fenced: only the newest connection can own the agent's live state. */
   public async recordConnection(agentId: string, connectionId: string): Promise<AgentEntity> {
-    const agent = await this.repository.findById(agentId);
+    const agent = await this.repository.markConnected(agentId, connectionId, Date.now());
     if (!agent) {
-      throw new NotFoundException(`Agent ${agentId} not found.`);
+      throw new ForbiddenException('Agent is missing or has been revoked.');
     }
-
-    if (agent.status === 'REVOKED') {
-      throw new ForbiddenException('Agent is revoked.');
-    }
-
-    const now = Date.now();
-    agent.status = 'CONNECTED';
-    agent.lastConnectedAt = now;
-    agent.lastHeartbeatAt = now;
-    agent.activeConnectionId = connectionId;
-    agent.activeConnectionGeneration++;
-
-    return this.repository.update(agent);
-  }
-
-  /**
-   * Updates last heartbeat timestamp for an active agent.
-   */
-  public async recordHeartbeat(agentId: string): Promise<AgentEntity> {
-    const agent = await this.repository.findById(agentId);
-    if (!agent) {
-      throw new NotFoundException(`Agent ${agentId} not found.`);
-    }
-
-    if (agent.status === 'REVOKED') {
-      throw new ForbiddenException('Agent is revoked.');
-    }
-
-    agent.lastHeartbeatAt = Date.now();
-    if (agent.status !== 'CONNECTED') {
-      agent.status = 'CONNECTED';
-    }
-
-    return this.repository.update(agent);
-  }
-
-  /**
-   * Records disconnection for an agent with generation fencing.
-   * If connectionId does not match current active connection, the event is ignored as stale.
-   */
-  public async recordDisconnection(
-    agentId: string,
-    connectionId?: string,
-  ): Promise<AgentEntity | null> {
-    const agent = await this.repository.findById(agentId);
-    if (!agent) return null;
-
-    // Fencing: If a specific connectionId is provided and the agent has since established
-    // a newer connection, ignore the stale disconnect event.
-    if (connectionId && agent.activeConnectionId && agent.activeConnectionId !== connectionId) {
-      this.logger.debug(
-        `Ignored stale disconnect event for agent ${agentId} (stale conn: ${connectionId}, active conn: ${agent.activeConnectionId})`,
-      );
-      return agent;
-    }
-
-    if (agent.status !== 'REVOKED') {
-      agent.status = 'DISCONNECTED';
-      agent.activeConnectionId = null;
-      return this.repository.update(agent);
-    }
-
     return agent;
   }
 
   /**
-   * Rotates credentials for an existing agent without modifying its identity or device metadata.
-   * Returns a newly generated token once and notifies active connections.
+   * Fenced heartbeat. A heartbeat arriving on a superseded connection is
+   * rejected instead of resurrecting CONNECTED state.
    */
+  public async recordHeartbeat(agentId: string, connectionId: string): Promise<AgentEntity> {
+    const agent = await this.repository.touchHeartbeat(agentId, connectionId, Date.now());
+    if (!agent) {
+      throw new ForbiddenException('Heartbeat rejected: connection is no longer active.');
+    }
+    return agent;
+  }
+
+  public async recordDisconnection(
+    agentId: string,
+    connectionId: string,
+  ): Promise<AgentEntity | null> {
+    const agent = await this.repository.markDisconnected(agentId, connectionId);
+    if (!agent) {
+      this.logger.debug(
+        `Ignored stale disconnect for agent ${agentId} (connection ${connectionId} is not active).`,
+      );
+    }
+    return agent;
+  }
+
   public async rotateCredentials(
     workspaceId: string,
     agentId: string,
     userId: string,
   ): Promise<RegisterAgentResponse> {
-    const agent = await this.repository.findByWorkspaceAndId(workspaceId, agentId);
-    if (!agent) {
+    const existing = await this.repository.findByWorkspaceAndId(workspaceId, agentId);
+    if (!existing) {
       throw new NotFoundException(`Agent ${agentId} not found in workspace ${workspaceId}.`);
     }
-
-    if (agent.status === 'REVOKED') {
+    if (existing.status === 'REVOKED') {
       throw new ForbiddenException('Cannot rotate credentials for a revoked agent.');
     }
 
     const { token, tokenHash, keyPrefix } = this.cryptoService.generateAgentSecret();
-    agent.tokenHash = tokenHash;
-    agent.keyPrefix = keyPrefix;
+    const rotated = await this.repository.rotateToken(
+      workspaceId,
+      agentId,
+      tokenHash,
+      keyPrefix,
+    );
 
-    const updated = await this.repository.update(agent);
-    this.logger.log(`Credentials rotated for agent: ${agent.name} (${agent.id}) by user ${userId}`);
+    if (!rotated) {
+      throw new ForbiddenException('Cannot rotate credentials for a revoked agent.');
+    }
 
-    // Notify listeners so active connection can be asked to re-authenticate
+    this.logger.log(`Credentials rotated for agent: ${rotated.name} (${rotated.id}) by user ${userId}`);
+
     for (const listener of this.rotationListeners) {
       try {
         listener(agentId);
@@ -241,37 +224,29 @@ export class AgentsService implements OnModuleInit {
     }
 
     return {
-      agent: updated.toDto(),
+      agent: rotated.toDto(this.config.heartbeatTimeoutMs),
       token,
     };
   }
 
-  /**
-   * Revokes an agent permanently. Enforces tenant isolation.
-   * Broadcasts revocation to active WebSocket sessions.
-   */
   public async revokeAgent(
     workspaceId: string,
     agentId: string,
     _userId: string,
   ): Promise<AgentDevice> {
-    const agent = await this.repository.findByWorkspaceAndId(workspaceId, agentId);
-    if (!agent) {
-      throw new NotFoundException(`Agent ${agentId} not found in workspace ${workspaceId}.`);
+    const revoked = await this.repository.revoke(workspaceId, agentId, Date.now());
+
+    if (!revoked) {
+      // Either it does not exist in this workspace, or it was already revoked.
+      const existing = await this.repository.findByWorkspaceAndId(workspaceId, agentId);
+      if (!existing) {
+        throw new NotFoundException(`Agent ${agentId} not found in workspace ${workspaceId}.`);
+      }
+      return existing.toDto(this.config.heartbeatTimeoutMs);
     }
 
-    if (agent.status === 'REVOKED') {
-      return agent.toDto();
-    }
+    this.logger.warn(`Agent revoked: ${revoked.name} (${revoked.id}) in workspace ${workspaceId}`);
 
-    agent.status = 'REVOKED';
-    agent.revokedAt = Date.now();
-    agent.activeConnectionId = null;
-    const updated = await this.repository.update(agent);
-
-    this.logger.warn(`Agent revoked: ${agent.name} (${agent.id}) in workspace ${workspaceId}`);
-
-    // Notify WebSocket gateway to immediately sever connection
     for (const listener of this.revocationListeners) {
       try {
         listener(agentId);
@@ -280,30 +255,50 @@ export class AgentsService implements OnModuleInit {
       }
     }
 
-    return updated.toDto();
+    return revoked.toDto(this.config.heartbeatTimeoutMs);
   }
 
-  /**
-   * Lists all agents belonging to a specific workspace.
-   * Strictly enforces tenant isolation.
-   */
   public async listAgents(workspaceId: string): Promise<AgentDevice[]> {
-    if (!workspaceId) {
-      throw new ConflictException('workspaceId is required.');
-    }
-
     const agents = await this.repository.findByWorkspace(workspaceId);
-    return agents.map((agent) => agent.toDto());
+    return agents.map((agent) => agent.toDto(this.config.heartbeatTimeoutMs));
   }
 
-  /**
-   * Retrieves single agent details within a workspace boundary.
-   */
   public async getAgent(workspaceId: string, agentId: string): Promise<AgentDevice> {
     const agent = await this.repository.findByWorkspaceAndId(workspaceId, agentId);
     if (!agent) {
       throw new NotFoundException(`Agent ${agentId} not found in workspace ${workspaceId}.`);
     }
-    return agent.toDto();
+    return agent.toDto(this.config.heartbeatTimeoutMs);
+  }
+
+  public getHeartbeatTimeoutMs(): number {
+    return this.config.heartbeatTimeoutMs;
+  }
+
+  private requireBoundedString(
+    value: unknown,
+    field: string,
+    min: number,
+    max: number,
+  ): string {
+    if (typeof value !== 'string') {
+      throw new ConflictException(`${field} must be a string.`);
+    }
+    const trimmed = value.trim();
+    if (trimmed.length < min || trimmed.length > max) {
+      throw new ConflictException(`${field} must be between ${min} and ${max} characters.`);
+    }
+    return trimmed;
+  }
+
+  private assertMetadataSize(metadata: unknown): void {
+    if (metadata === undefined || metadata === null) return;
+    if (typeof metadata !== 'object' || Array.isArray(metadata)) {
+      throw new ConflictException('metadata must be an object.');
+    }
+    const size = Buffer.byteLength(JSON.stringify(metadata), 'utf8');
+    if (size > MAX_METADATA_BYTES) {
+      throw new ConflictException(`metadata must be at most ${MAX_METADATA_BYTES} bytes.`);
+    }
   }
 }

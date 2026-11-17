@@ -1,4 +1,5 @@
 import {
+  Inject,
   Injectable,
   OnModuleInit,
   OnModuleDestroy,
@@ -15,6 +16,7 @@ import type {
   AgentRevokedMessage,
 } from '@luxray/shared';
 import { AgentsService } from '../services/agents.service';
+import { CONFIG, type AppConfig } from '../../../config/app-config';
 
 interface ActiveConnection {
   connectionId: string;
@@ -22,7 +24,6 @@ interface ActiveConnection {
   ws: WebSocket;
   connectedAt: number;
   lastHeartbeatAt: number;
-  messageHistory: number[];
 }
 
 @Injectable()
@@ -33,28 +34,31 @@ export class AgentsWebSocketServer implements OnModuleInit, OnModuleDestroy {
   private sweepTimer: NodeJS.Timeout | null = null;
   private unsubscribeRevocation: (() => void) | null = null;
   private unsubscribeRotation: (() => void) | null = null;
+  private readonly heartbeatIntervalMs = 10_000;
 
-  private static readonly MAX_PAYLOAD_BYTES = 64 * 1024; // 64 KB
-  private static readonly RATE_LIMIT_WINDOW_MS = 10000; // 10s
-  private static readonly RATE_LIMIT_MAX_MESSAGES = 50; // max 50 msgs / 10s
+  private static readonly MAX_PAYLOAD_BYTES = 64 * 1024;
+  private static readonly RATE_LIMIT_WINDOW_MS = 10_000;
+  private static readonly RATE_LIMIT_MAX_MESSAGES = 50;
+  private static readonly HANDSHAKE_TIMEOUT_MS = 10_000;
 
-  constructor(private readonly agentsService: AgentsService) {}
+  constructor(
+    private readonly agentsService: AgentsService,
+    @Inject(CONFIG) private readonly config: AppConfig,
+  ) {}
 
   public onModuleInit(): void {
-    // Listen for agent revocations to immediately sever connections
     this.unsubscribeRevocation = this.agentsService.onRevoke((agentId) => {
       this.handleAgentRevocation(agentId);
     });
 
-    // Listen for credential rotations to require re-authentication
     this.unsubscribeRotation = this.agentsService.onRotate((agentId) => {
       this.handleAgentRotation(agentId);
     });
 
-    // Start background heartbeat sweep timer (every 10s)
     this.sweepTimer = setInterval(() => {
       this.sweepStaleConnections();
-    }, 10000);
+    }, Math.min(10_000, this.config.heartbeatTimeoutMs));
+    this.sweepTimer.unref?.();
   }
 
   public onModuleDestroy(): void {
@@ -74,38 +78,46 @@ export class AgentsWebSocketServer implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * Attaches the WebSocket server to an existing HTTP server.
+   * Binds a standalone listener. The agent gateway is intentionally a separate
+   * port from the HTTP API so that it can be placed behind its own TLS proxy.
    */
-  public attachToServer(server: any, path = '/v1/agent/socket'): void {
-    this.wss = new WebSocketServer({
-      server,
-      path,
-      maxPayload: AgentsWebSocketServer.MAX_PAYLOAD_BYTES,
-    });
-    this.setupListeners();
-    this.logger.log(`Agents WebSocket Server attached on path ${path} (maxPayload: 64KB)`);
-  }
+  public listen(
+    port: number = this.config.wsPort,
+    host: string = this.config.wsHost,
+    path: string = this.config.wsPath,
+  ): Promise<number> {
+    return new Promise((resolve, reject) => {
+      const wss = new WebSocketServer({
+        port,
+        host,
+        path,
+        maxPayload: AgentsWebSocketServer.MAX_PAYLOAD_BYTES,
+        verifyClient: (info, callback) => {
+          const origin = info.origin;
+          if (origin && !this.isOriginAllowed(origin)) {
+            callback(false, 403, 'Origin not allowed');
+            return;
+          }
+          callback(true);
+        },
+      });
 
-  /**
-   * Binds to a standalone port for isolated testing or service mode.
-   */
-  public listen(port = 0, host = '127.0.0.1', path = '/v1/agent/socket'): Promise<number> {
-    return new Promise((resolve) => {
-      this.wss = new WebSocketServer(
-        {
-          port,
-          host,
-          path,
-          maxPayload: AgentsWebSocketServer.MAX_PAYLOAD_BYTES,
-        },
-        () => {
-          this.setupListeners();
-          const addr = this.wss?.address();
-          const actualPort = typeof addr === 'object' && addr ? addr.port : port;
-          this.logger.log(`Agents WebSocket Server listening on http://${host}:${actualPort}${path}`);
-          resolve(actualPort);
-        },
-      );
+      this.wss = wss;
+
+      wss.once('listening', () => {
+        this.setupListeners();
+        const address = wss.address();
+        const actualPort = typeof address === 'object' && address ? address.port : port;
+        this.logger.log(
+          `Agent gateway listening on ws://${host}:${actualPort}${path} (maxPayload: 64KB)`,
+        );
+        resolve(actualPort);
+      });
+
+      wss.once('error', (err) => {
+        this.logger.error(`Agent gateway failed to start: ${err.message}`);
+        reject(err);
+      });
     });
   }
 
@@ -117,9 +129,14 @@ export class AgentsWebSocketServer implements OnModuleInit, OnModuleDestroy {
     return this.activeConnections.has(agentId);
   }
 
+  private isOriginAllowed(origin: string): boolean {
+    // Agents are native processes and normally send no Origin at all. A browser
+    // can only reach this endpoint if its origin is explicitly allow-listed.
+    return this.config.corsOrigins.includes('*') || this.config.corsOrigins.includes(origin);
+  }
+
   private setupListeners(): void {
     if (!this.wss) return;
-
     this.wss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
       this.handleRawConnection(ws, req);
     });
@@ -128,20 +145,23 @@ export class AgentsWebSocketServer implements OnModuleInit, OnModuleDestroy {
   private handleRawConnection(ws: WebSocket, req: IncomingMessage): void {
     const connectionId = crypto.randomUUID();
     let authenticatedAgentId: string | null = null;
+    let handshakeInFlight = false;
     const socketMessageHistory: number[] = [];
 
-    // Timeout handshake if client sends nothing within 10 seconds
+    if (req.socket.remoteAddress) {
+      this.logger.debug(`Inbound agent socket ${connectionId} from ${req.socket.remoteAddress}`);
+    }
+
     const authTimeout = setTimeout(() => {
       if (!authenticatedAgentId) {
         this.sendError(ws, 'HANDSHAKE_TIMEOUT', 'Authentication handshake timed out.', true);
         ws.close(4008, 'Handshake Timeout');
       }
-    }, 10000);
+    }, AgentsWebSocketServer.HANDSHAKE_TIMEOUT_MS);
 
     ws.on('message', async (data: Buffer | string) => {
       const now = Date.now();
 
-      // Rate limiting: clean up older entries in sliding window
       const cutoff = now - AgentsWebSocketServer.RATE_LIMIT_WINDOW_MS;
       while (socketMessageHistory.length > 0 && (socketMessageHistory[0] ?? 0) < cutoff) {
         socketMessageHistory.shift();
@@ -155,35 +175,67 @@ export class AgentsWebSocketServer implements OnModuleInit, OnModuleDestroy {
         return;
       }
 
+      let msg: AgentProtocolMessage;
       try {
         const raw = typeof data === 'string' ? data : data.toString('utf-8');
-        const msg = JSON.parse(raw) as AgentProtocolMessage;
-
-        if (!msg || typeof msg !== 'object' || typeof msg.type !== 'string') {
-          this.sendError(ws, 'MALFORMED_MESSAGE', 'Message must be a valid JSON object with a type string.');
+        const parsed: unknown = JSON.parse(raw);
+        if (
+          typeof parsed !== 'object' ||
+          parsed === null ||
+          typeof (parsed as { type?: unknown }).type !== 'string'
+        ) {
+          this.sendError(
+            ws,
+            'MALFORMED_MESSAGE',
+            'Message must be a valid JSON object with a type string.',
+          );
           return;
         }
-
-        // Enforce pre-authentication check: ONLY agent.hello allowed before authentication
-        if (!authenticatedAgentId && msg.type !== 'agent.hello') {
-          this.sendError(ws, 'UNAUTHENTICATED', 'Must send agent.hello before any other messages.', true);
-          ws.close(4401, 'Unauthorized');
-          return;
-        }
-
-        // Prevent repeated agent.hello on an already authenticated socket
-        if (authenticatedAgentId && msg.type === 'agent.hello') {
-          this.sendError(ws, 'ALREADY_AUTHENTICATED', 'Socket is already authenticated.');
-          return;
-        }
-
-        await this.handleMessage(ws, connectionId, msg, (agentId) => {
-          authenticatedAgentId = agentId;
-          clearTimeout(authTimeout);
-        });
-      } catch (err: unknown) {
-        this.logger.error(`Error processing message: ${(err as Error).message}`);
+        msg = parsed as AgentProtocolMessage;
+      } catch {
         this.sendError(ws, 'MALFORMED_MESSAGE', 'Failed to parse JSON protocol message.');
+        return;
+      }
+
+      // Only agent.hello is permitted before authentication.
+      if (!authenticatedAgentId && msg.type !== 'agent.hello') {
+        this.sendError(ws, 'UNAUTHENTICATED', 'Must send agent.hello before any other messages.', true);
+        ws.close(4401, 'Unauthorized');
+        return;
+      }
+
+      if (authenticatedAgentId && msg.type === 'agent.hello') {
+        this.sendError(ws, 'ALREADY_AUTHENTICATED', 'Socket is already authenticated.');
+        return;
+      }
+
+      // Serialize the handshake so two rapid hello frames cannot both pass the
+      // unauthenticated check before either completes.
+      if (msg.type === 'agent.hello') {
+        if (handshakeInFlight) {
+          this.sendError(ws, 'HANDSHAKE_IN_PROGRESS', 'Handshake already in progress.', true);
+          ws.close(4409, 'Handshake In Progress');
+          return;
+        }
+        handshakeInFlight = true;
+        try {
+          const agentId = await this.handleHello(ws, connectionId, msg);
+          if (agentId) {
+            authenticatedAgentId = agentId;
+            clearTimeout(authTimeout);
+          }
+        } finally {
+          handshakeInFlight = false;
+        }
+        return;
+      }
+
+      try {
+        await this.handleMessage(ws, connectionId, msg);
+      } catch (err) {
+        this.logger.error(`Error processing message: ${(err as Error).message}`);
+        this.sendError(ws, 'INTERNAL_ERROR', 'Failed to process protocol message.', true);
+        ws.close(1011, 'Internal Error');
       }
     });
 
@@ -203,15 +255,10 @@ export class AgentsWebSocketServer implements OnModuleInit, OnModuleDestroy {
     ws: WebSocket,
     connectionId: string,
     msg: AgentProtocolMessage,
-    onAuthSuccess: (agentId: string) => void,
   ): Promise<void> {
     switch (msg.type) {
-      case 'agent.hello': {
-        await this.handleHello(ws, connectionId, msg, onAuthSuccess);
-        break;
-      }
       case 'agent.heartbeat': {
-        await this.handleHeartbeat(ws, connectionId, msg);
+        await this.handleHeartbeat(ws, connectionId, msg.agentId);
         break;
       }
       case 'agent.status': {
@@ -219,43 +266,51 @@ export class AgentsWebSocketServer implements OnModuleInit, OnModuleDestroy {
         break;
       }
       default: {
-        this.sendError(ws, 'UNKNOWN_MESSAGE_TYPE', `Unknown message type: ${(msg as any).type}`);
+        this.sendError(ws, 'UNKNOWN_MESSAGE_TYPE', `Unknown message type: ${msg.type}`);
       }
     }
   }
 
+  /** Returns the authenticated agent id, or null when the handshake failed. */
   private async handleHello(
     ws: WebSocket,
     connectionId: string,
-    msg: any,
-    onAuthSuccess: (agentId: string) => void,
-  ): Promise<void> {
-    try {
-      const agent = await this.agentsService.authenticateToken(msg.token);
+    msg: { agentId?: unknown; token?: unknown },
+  ): Promise<string | null> {
+    const agentId = typeof msg.agentId === 'string' ? msg.agentId : '';
+    const token = typeof msg.token === 'string' ? msg.token : '';
 
-      // Verify the authenticated agent ID matches the supplied agentId
-      if (agent.id !== msg.agentId) {
+    if (!agentId || !token) {
+      this.sendError(ws, 'MALFORMED_HELLO', 'agent.hello requires agentId and token.', true);
+      ws.close(4400, 'Malformed Hello');
+      return null;
+    }
+
+    try {
+      const agent = await this.agentsService.authenticateToken(token);
+
+      if (agent.id !== agentId) {
         this.sendError(ws, 'INVALID_IDENTITY', 'Supplied agentId does not match token identity.', true);
         ws.close(4403, 'Forbidden');
-        return;
+        return null;
       }
 
-      // Check for duplicate connection: replace old connection gracefully
       const existing = this.activeConnections.get(agent.id);
       if (existing && existing.connectionId !== connectionId) {
-        this.logger.warn(`Duplicate connection detected for agent ${agent.id}. Terminating older session.`);
-        this.sendError(
-          existing.ws,
-          'DUPLICATE_CONNECTION',
-          'A newer connection has replaced this session.',
-          true,
-        );
-        existing.ws.close(4009, 'Replaced by Newer Connection');
+        this.logger.warn(`Duplicate connection for agent ${agent.id}. Replacing older session.`);
+        this.sendError(existing.ws, 'DUPLICATE_CONNECTION', 'A newer connection replaced this session.', true);
+        try {
+          existing.ws.close(4009, 'Replaced by Newer Connection');
+        } catch {
+          // Already gone.
+        }
         this.activeConnections.delete(agent.id);
       }
 
-      onAuthSuccess(agent.id);
       const now = Date.now();
+      // Fenced DB write before the in-memory registration, so a concurrent
+      // revocation rejects the connection instead of admitting it.
+      await this.agentsService.recordConnection(agent.id, connectionId);
 
       this.activeConnections.set(agent.id, {
         connectionId,
@@ -263,35 +318,34 @@ export class AgentsWebSocketServer implements OnModuleInit, OnModuleDestroy {
         ws,
         connectedAt: now,
         lastHeartbeatAt: now,
-        messageHistory: [],
       });
-
-      await this.agentsService.recordConnection(agent.id, connectionId);
 
       const ack: AgentConnectedMessage = {
         type: 'agent.connected',
         version: '1.0',
         agentId: agent.id,
         connectionId,
-        heartbeatIntervalMs: 10000,
+        heartbeatIntervalMs: this.heartbeatIntervalMs,
         timestamp: now,
       };
 
       ws.send(JSON.stringify(ack));
       this.logger.log(`Agent connected & verified: ${agent.name} (${agent.id})`);
-    } catch (err: unknown) {
-      this.logger.warn(`Authentication failed for agent ${msg.agentId}: ${(err as Error).message}`);
+      return agent.id;
+    } catch (err) {
+      this.logger.warn(`Authentication failed for agent ${agentId}: ${(err as Error).message}`);
       this.sendError(ws, 'UNAUTHORIZED', (err as Error).message, true);
       ws.close(4401, 'Unauthorized');
+      return null;
     }
   }
 
   private async handleHeartbeat(
     ws: WebSocket,
     connectionId: string,
-    msg: any,
+    agentId: string,
   ): Promise<void> {
-    const active = this.activeConnections.get(msg.agentId);
+    const active = this.activeConnections.get(agentId);
     if (!active || active.connectionId !== connectionId) {
       this.sendError(ws, 'UNAUTHENTICATED', 'Heartbeat rejected from unauthenticated connection.', true);
       ws.close(4401, 'Unauthorized');
@@ -299,20 +353,20 @@ export class AgentsWebSocketServer implements OnModuleInit, OnModuleDestroy {
     }
 
     try {
-      await this.agentsService.recordHeartbeat(msg.agentId);
+      await this.agentsService.recordHeartbeat(agentId, connectionId);
       active.lastHeartbeatAt = Date.now();
 
       const ack: AgentHeartbeatAckMessage = {
         type: 'agent.heartbeat.ack',
         version: '1.0',
-        agentId: msg.agentId,
+        agentId,
         receivedAt: active.lastHeartbeatAt,
         timestamp: Date.now(),
       };
 
       ws.send(JSON.stringify(ack));
-    } catch (err: unknown) {
-      this.logger.warn(`Heartbeat error for ${msg.agentId}: ${(err as Error).message}`);
+    } catch (err) {
+      this.logger.warn(`Heartbeat rejected for ${agentId}: ${(err as Error).message}`);
       this.sendError(ws, 'HEARTBEAT_FAILED', (err as Error).message, true);
       ws.close(4401, 'Unauthorized');
     }
@@ -325,10 +379,11 @@ export class AgentsWebSocketServer implements OnModuleInit, OnModuleDestroy {
     reason: string,
   ): void {
     const active = this.activeConnections.get(agentId);
-    // Generation fencing: Only delete and update DB if this socket is still the active one
     if (active && active.connectionId === connectionId) {
       this.activeConnections.delete(agentId);
-      this.agentsService.recordDisconnection(agentId, connectionId).catch(() => {});
+      void this.agentsService.recordDisconnection(agentId, connectionId).catch((err) => {
+        this.logger.error(`Failed to record disconnection for ${agentId}: ${(err as Error).message}`);
+      });
       this.logger.log(`Agent disconnected: ${agentId} (code: ${code}, reason: ${reason || 'none'})`);
     }
   }
@@ -343,7 +398,7 @@ export class AgentsWebSocketServer implements OnModuleInit, OnModuleDestroy {
       type: 'agent.revoked',
       version: '1.0',
       agentId,
-      reason: 'Agent has been permanently revoked by workspace administrator.',
+      reason: 'Agent has been permanently revoked by a workspace administrator.',
       timestamp: Date.now(),
     };
 
@@ -351,7 +406,7 @@ export class AgentsWebSocketServer implements OnModuleInit, OnModuleDestroy {
       active.ws.send(JSON.stringify(msg));
       active.ws.close(4401, 'Agent Revoked');
     } catch {
-      // Ignore if socket already closed
+      // Socket already closed.
     }
 
     this.activeConnections.delete(agentId);
@@ -366,40 +421,41 @@ export class AgentsWebSocketServer implements OnModuleInit, OnModuleDestroy {
     this.sendError(
       active.ws,
       'CREDENTIALS_ROTATED',
-      'Agent credentials were rotated. Please re-authenticate with new token.',
+      'Agent credentials were rotated. Re-authenticate with the new token.',
       true,
     );
 
     try {
       active.ws.close(4401, 'Credentials Rotated');
-    } catch {}
+    } catch {
+      // Socket already closed.
+    }
 
     this.activeConnections.delete(agentId);
   }
 
   private sweepStaleConnections(): void {
     const now = Date.now();
-    const timeoutThreshold = 30000; // 30 seconds
+    const threshold = this.config.heartbeatTimeoutMs;
 
     for (const [agentId, active] of this.activeConnections.entries()) {
-      if (now - active.lastHeartbeatAt > timeoutThreshold) {
-        this.logger.warn(`Terminating stale connection for agent ${agentId}. No heartbeat in ${now - active.lastHeartbeatAt}ms`);
+      if (now - active.lastHeartbeatAt > threshold) {
+        this.logger.warn(
+          `Terminating stale connection for agent ${agentId}. No heartbeat in ${now - active.lastHeartbeatAt}ms`,
+        );
         this.sendError(active.ws, 'HEARTBEAT_TIMEOUT', 'Heartbeat timeout. Disconnecting stale session.', true);
         try {
           active.ws.terminate();
-        } catch {}
+        } catch {
+          // Ignore.
+        }
         this.activeConnections.delete(agentId);
-        this.agentsService.recordDisconnection(agentId, active.connectionId).catch(() => {});
+        void this.agentsService.recordDisconnection(agentId, active.connectionId).catch(() => {});
       }
     }
   }
 
-  private sendError(
-    ws: WebSocket,
-    code: string,
-    message: string,
-    fatal = false,
-  ): void {
+  private sendError(ws: WebSocket, code: string, message: string, fatal = false): void {
     if (ws.readyState !== WebSocket.OPEN) return;
 
     const payload: AgentErrorMessage = {
@@ -413,19 +469,23 @@ export class AgentsWebSocketServer implements OnModuleInit, OnModuleDestroy {
 
     try {
       ws.send(JSON.stringify(payload));
-    } catch {}
+    } catch {
+      // Ignore send failures on a closing socket.
+    }
   }
 
   public close(): void {
-    if (this.wss) {
-      for (const active of this.activeConnections.values()) {
-        try {
-          active.ws.close(1001, 'Server Shutting Down');
-        } catch {}
+    if (!this.wss) return;
+
+    for (const active of this.activeConnections.values()) {
+      try {
+        active.ws.close(1001, 'Server Shutting Down');
+      } catch {
+        // Ignore.
       }
-      this.activeConnections.clear();
-      this.wss.close();
-      this.wss = null;
     }
+    this.activeConnections.clear();
+    this.wss.close();
+    this.wss = null;
   }
 }
