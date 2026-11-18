@@ -229,7 +229,7 @@ describe('TaskExecutor', () => {
     assert.match(failure.error, /execution limit/);
   });
 
-  test('refuses EXPLORATION jobs instead of pretending to crawl', async () => {
+  test('refuses EXPLORATION jobs when no runner is installed', async () => {
     const { executor, sent } = buildExecutor();
     executor.handleOffer(makeOffer({ task: makeTask({ jobType: 'EXPLORATION' }) }));
 
@@ -238,7 +238,123 @@ describe('TaskExecutor', () => {
 
     const failure = messagesOfType(sent, 'task.fail')[0];
     assert.ok(failure);
-    assert.match(failure.error, /Milestone 4/);
+    assert.match(failure.error, /no exploration runner/);
+  });
+
+  test('runs EXPLORATION through the injected runner and reports its summary', async () => {
+    const seen: { taskId: string; startUrl: string }[] = [];
+    const { executor, sent } = buildExecutor({
+      explorationRunner: async (execution, task) => {
+        seen.push({ taskId: task.id, startUrl: task.startUrl });
+        execution.reportProgress(42, 'page 1/5');
+        execution.checkpoint('pages:5', { pagesVisited: 5 });
+        return { pagesVisited: 5, transactionsCaptured: 17, artifactDir: '/tmp/run' };
+      },
+    });
+
+    executor.handleOffer(
+      makeOffer({
+        task: makeTask({ jobType: 'EXPLORATION', startUrl: 'https://example.com/' }),
+      }),
+    );
+    await waitFor(() => count(sent, 'task.complete') === 1);
+    await executor.shutdown();
+
+    assert.deepEqual(seen, [{ taskId: 'task_1', startUrl: 'https://example.com/' }]);
+
+    const complete = messagesOfType(sent, 'task.complete')[0];
+    assert.ok(complete);
+    assert.equal(complete.summary?.['jobType'], 'EXPLORATION');
+    assert.equal(complete.summary?.['pagesVisited'], 5);
+    assert.equal(complete.summary?.['transactionsCaptured'], 17);
+
+    const progress = messagesOfType(sent, 'task.progress');
+    assert.ok(progress.some((message) => message.percent === 42));
+
+    const checkpoint = messagesOfType(sent, 'task.checkpoint')[0];
+    assert.ok(checkpoint);
+    assert.equal(checkpoint.label, 'pages:5');
+    assert.equal(count(sent, 'task.fail'), 0);
+  });
+
+  test('gives EXPLORATION jobs the longer execution limit', async () => {
+    const { executor, sent } = buildExecutor({
+      maxJobDurationMs: 1_000,
+      explorationMaxDurationMs: 30,
+      explorationRunner: (execution) =>
+        new Promise((_resolve, reject) => {
+          execution.signal.addEventListener('abort', () => reject(new Error('aborted')), {
+            once: true,
+          });
+        }),
+    });
+
+    executor.handleOffer(makeOffer({ task: makeTask({ jobType: 'EXPLORATION' }) }));
+    await waitFor(() => count(sent, 'task.fail') === 1);
+    await executor.shutdown();
+
+    const failure = messagesOfType(sent, 'task.fail')[0];
+    assert.ok(failure);
+    assert.match(failure.error, /30ms execution limit/);
+  });
+
+  test('fails in-flight work on operator interrupt', async () => {    const { executor, sent } = buildExecutor({ testSteps: 200, testStepDelayMs: 5 });
+    executor.handleOffer(makeOffer());
+    await waitFor(() => count(sent, 'task.ack') === 1);
+
+    executor.failActiveJobs('Stopped by the operator (Ctrl+C).');
+    await executor.shutdown();
+
+    const failures = messagesOfType(sent, 'task.fail');
+    assert.equal(failures.length, 1);
+    assert.equal(failures[0]?.error, 'Stopped by the operator (Ctrl+C).');
+    assert.equal(count(sent, 'task.complete'), 0);
+  });
+
+  test('waitForJobStarted resolves immediately when the lease was already accepted', async () => {
+    const { executor } = buildExecutor({ testSteps: 1, testStepDelayMs: 1 });
+    executor.handleOffer(makeOffer());
+
+    assert.equal(await executor.waitForJobStarted('task_1', 10_000), 'started');
+    await executor.shutdown();
+  });
+
+  test('waitForJobStarted wakes when the offer arrives later', async () => {
+    const { executor } = buildExecutor({ testSteps: 1, testStepDelayMs: 1 });
+    const waiting = executor.waitForJobStarted('task_1', 5_000);
+    setTimeout(() => executor.handleOffer(makeOffer()), 20);
+
+    assert.equal(await waiting, 'started');
+    await executor.shutdown();
+  });
+
+  test('waitForJobStarted times out when no offer arrives', async () => {
+    const { executor } = buildExecutor();
+
+    assert.equal(await executor.waitForJobStarted('task_1', 20), 'timeout');
+    await executor.shutdown();
+  });
+
+  test('a slow job is reported as started and keeps running past the start window', async () => {
+    // Regression: the CLI raced a fixed 90s timer against completion, so any
+    // crawl longer than 90s was aborted as "no offer arrived".
+    const { executor, sent } = buildExecutor({
+      testSteps: 40,
+      testStepDelayMs: 5,
+      maxJobDurationMs: 10_000,
+    });
+
+    const waiting = executor.waitForJobStarted('task_1', 40);
+    executor.handleOffer(makeOffer());
+    assert.equal(await waiting, 'started');
+
+    // Still running well after the start window elapsed.
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(executor.getRunningJobCount(), 1);
+    assert.equal(count(sent, 'task.complete'), 0);
+
+    await waitFor(() => count(sent, 'task.complete') === 1);
+    await executor.shutdown();
   });
 
   test('serializes jobs when the concurrency limit is one', async () => {

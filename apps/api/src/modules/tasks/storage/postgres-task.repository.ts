@@ -32,7 +32,7 @@ import type {
 import { ACTIVE_EXPLORATION_STATUSES, CHECKPOINTABLE_EXPLORATION_STATUSES } from '../domain/task-status';
 
 const TASK_COLUMNS = `
-  id, workspace_id, created_by_user_id, name, start_url, job_type, scope,
+  id, workspace_id, created_by_user_id, created_by_agent_id, name, start_url, job_type, scope,
   exploration_status, processing_status, assigned_agent_id, lease_id, lease_expires_at,
   acknowledged_at, progress, attempts, max_attempts, last_error, idempotency_key,
   request_fingerprint, created_at, updated_at, started_at, completed_at, paused_at,
@@ -53,6 +53,7 @@ function toEntity(row: ExplorationTaskRow): ExplorationTaskEntity {
     id: row.id,
     workspaceId: row.workspace_id,
     createdByUserId: row.created_by_user_id,
+    createdByAgentId: row.created_by_agent_id,
     name: row.name,
     startUrl: row.start_url,
     jobType: row.job_type as ExplorationJobType,
@@ -154,7 +155,8 @@ export class PostgresTaskRepository implements ExplorationTaskRepository {
         `INSERT INTO exploration_tasks (${TASK_COLUMNS})
          VALUES (
            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
-           $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26
+           $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26,
+           $27
          )
          ON CONFLICT (workspace_id, idempotency_key)
            WHERE idempotency_key IS NOT NULL
@@ -164,6 +166,7 @@ export class PostgresTaskRepository implements ExplorationTaskRepository {
           task.id,
           task.workspaceId,
           task.createdByUserId,
+          task.createdByAgentId,
           task.name,
           task.startUrl,
           task.jobType,

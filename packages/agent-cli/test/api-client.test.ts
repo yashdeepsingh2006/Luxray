@@ -2,6 +2,7 @@ import { test, describe } from 'node:test';
 import * as assert from 'node:assert/strict';
 import {
   LuxrayApiError,
+  createAgentExplorationTask,
   login,
   registerAgent,
   type FetchLike,
@@ -88,6 +89,26 @@ describe('Luxray API client', () => {
     const body = JSON.parse(calls[0]!.init.body ?? '{}');
     assert.equal(body.workspaceId, undefined);
     assert.equal(body.name, 'Laptop');
+  });
+
+  test('createAgentExplorationTask authenticates with the agent token and sends the scope', async () => {
+    const { fetch, calls } = recorder({ task: { id: 'task_1' } });
+
+    const result = await createAgentExplorationTask(fetch, 'http://localhost:3000/', 'lux_agt_secret', {
+      startUrl: 'https://example.com/',
+      jobType: 'EXPLORATION',
+      scope: { allowedDomains: ['example.com'], maxPages: 10, maxDepth: 1 },
+    });
+
+    assert.equal(result.task.id, 'task_1');
+    assert.equal(calls[0]!.url, 'http://localhost:3000/v1/agent/tasks/explore');
+    assert.equal(calls[0]!.init.method, 'POST');
+    assert.equal(calls[0]!.init.headers?.['Authorization'], 'Bearer lux_agt_secret');
+    assert.deepEqual(JSON.parse(calls[0]!.init.body ?? '{}'), {
+      startUrl: 'https://example.com/',
+      jobType: 'EXPLORATION',
+      scope: { allowedDomains: ['example.com'], maxPages: 10, maxDepth: 1 },
+    });
   });
 
   test('surfaces the HTTP status and body on failure', async () => {

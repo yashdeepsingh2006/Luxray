@@ -1011,5 +1011,113 @@ describe('ExplorationTasksService agent execution channel', () => {
     expect(task.task.assignedAgentId).toBeNull();
     expect(task.task.leaseId).toBeNull();
   });
+
+  /* -------------------------------------------------------------------- */
+  /* Terminal-first task creation (an agent asks for its own work)         */
+  /* -------------------------------------------------------------------- */
+
+  describe('createAndAssignForAgent', () => {
+    it('creates, assigns to the requesting agent, and records the agent as origin', async () => {
+      const { service, agents, repository } = build();
+      const agent = await seedAgent(agents);
+
+      const task = await service.createAndAssignForAgent(agent, {
+        startUrl: 'https://example.com/docs',
+        jobType: 'EXPLORATION',
+      });
+
+      expect(task.createdByUserId).toBeNull();
+      expect(task.createdByAgentId).toBe(agent.id);
+      expect(task.assignedAgentId).toBe(agent.id);
+      expect(task.leaseId).toMatch(/^lease_/);
+      expect(task.attempts).toBe(1);
+      expect(task.explorationStatus).toBe('INITIALIZING');
+
+      const events = await repository.listEvents(WS, task.id, 10);
+      const created = events.find((event) => event.type === 'CREATED');
+      expect(created).toMatchObject({
+        actorUserId: null,
+        actorAgentId: agent.id,
+        toStatus: 'QUEUED',
+      });
+      const assigned = events.find((event) => event.type === 'ASSIGNED');
+      expect(assigned).toMatchObject({ actorUserId: null, actorAgentId: agent.id });
+    });
+
+    it('emits the assignment so the dispatcher can offer it immediately', async () => {
+      const { service, agents } = build();
+      const agent = await seedAgent(agents);
+      const offered: string[] = [];
+      service.onAssignment((task) => offered.push(task.id));
+
+      const task = await service.createAndAssignForAgent(agent, {
+        startUrl: 'https://example.com/docs',
+      });
+
+      expect(offered).toEqual([task.id]);
+    });
+
+    it('cancels the task instead of leaving it orphaned when assignment fails', async () => {
+      const { service, agents, repository } = build();
+      const agent = await seedAgent(agents, WS, { status: 'REVOKED' });
+
+      let createdId = '';
+      const originalCreate = repository.create.bind(repository);
+      jest.spyOn(repository, 'create').mockImplementation(async (input) => {
+        createdId = input.task.id;
+        return originalCreate(input);
+      });
+
+      await expect(
+        service.createAndAssignForAgent(agent, { startUrl: 'https://example.com/docs' }),
+      ).rejects.toBeInstanceOf(ConflictException);
+
+      const orphan = await repository.findById(WS, createdId);
+      expect(orphan?.explorationStatus).toBe('CANCELLED');
+    });
+
+    it('records the completion summary on the terminal status event', async () => {
+      const { service, agents, repository } = build();
+      const agent = await seedAgent(agents);
+      const task = await service.createAndAssignForAgent(agent, {
+        startUrl: 'https://example.com/docs',
+      });
+      await service.acknowledgeTask(WS, agent.id, task.id, task.leaseId!);
+
+      await service.reportAgentStatus(
+        WS,
+        agent.id,
+        task.id,
+        task.leaseId!,
+        'COMPLETED',
+        undefined,
+        { pagesVisited: 4, transactionsCaptured: 12 },
+      );
+
+      const events = await repository.listEvents(WS, task.id, 20);
+      const completed = events.find(
+        (event) => event.type === 'STATUS_CHANGED' && event.toStatus === 'COMPLETED',
+      );
+      expect(completed?.metadata).toMatchObject({
+        summary: { pagesVisited: 4, transactionsCaptured: 12 },
+      });
+      expect(completed?.actorAgentId).toBe(agent.id);
+    });
+
+    it('rejects a summary large enough to bloat the event log', async () => {
+      const { service, agents } = build();
+      const agent = await seedAgent(agents);
+      const task = await service.createAndAssignForAgent(agent, {
+        startUrl: 'https://example.com/docs',
+      });
+      await service.acknowledgeTask(WS, agent.id, task.id, task.leaseId!);
+
+      await expect(
+        service.reportAgentStatus(WS, agent.id, task.id, task.leaseId!, 'COMPLETED', undefined, {
+          blob: 'x'.repeat(17 * 1024),
+        }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+    });
+  });
 });
 

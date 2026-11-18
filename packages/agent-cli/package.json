@@ -1,4 +1,4 @@
-{
+﻿{
   "name": "@luxray/agent-cli",
   "version": "0.1.0",
   "private": true,
@@ -15,6 +15,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@luxray/exploration-worker": "workspace:*",
     "@luxray/shared": "workspace:*",
     "ws": "^8.18.0"
   },

@@ -10,6 +10,7 @@ import type {
   AgentTaskProgressMessage,
   AgentTaskRenewMessage,
   AgentTaskRenewedMessage,
+  ExplorationTask,
 } from '@luxray/shared';
 import { runTestJob } from './test-job.js';
 
@@ -20,6 +21,39 @@ export interface TaskExecutorLogger {
   debug: (...args: unknown[]) => void;
 }
 
+/** What a job implementation may use while it runs. */
+export interface JobExecutionContext {
+  readonly signal: AbortSignal;
+  readonly reportProgress: (percent: number, message: string) => void;
+  readonly checkpoint: (label: string, state: Record<string, unknown>) => void;
+  readonly sleep: (ms: number) => Promise<void>;
+}
+
+/**
+ * Executes one `EXPLORATION` job. Injected rather than imported so the executor
+ * keeps no browser dependency: the CLI supplies the isolated browser worker.
+ * Resolving with a summary records it in the task history.
+ */
+export type ExplorationJobRunner = (
+  execution: JobExecutionContext,
+  task: ExplorationTask,
+) => Promise<Record<string, unknown>>;
+
+export type JobOutcome = 'completed' | 'failed' | 'stopped';
+
+/** Result of waiting for a specific task to start executing locally. */
+export type JobStartOutcome = 'started' | 'timeout';
+
+/** How a job ended, for callers that drive one task at a time. */
+export interface JobFinishedInfo {
+  readonly taskId: string;
+  readonly leaseId: string;
+  readonly jobType: string;
+  readonly outcome: JobOutcome;
+  readonly stopReason: StopReason | null;
+  readonly error: string | null;
+}
+
 export interface TaskExecutorOptions {
   readonly agentId: string;
   /** Transport sink. Returns false when the socket is not currently usable. */
@@ -28,12 +62,18 @@ export interface TaskExecutorOptions {
   readonly maxConcurrentJobs?: number;
   /** Hard limit for one job; exceeding it fails the task. */
   readonly maxJobDurationMs?: number;
+  /** Hard limit for one exploration job; browsers are slower than test jobs. */
+  readonly explorationMaxDurationMs?: number;
   /** Minimum gap between progress frames. */
   readonly progressIntervalMs?: number;
   /** Overrides lease-based renewal interval. */
   readonly leaseRenewIntervalMs?: number;
   /** Largest checkpoint payload the transport will carry. */
   readonly checkpointMaxBytes?: number;
+  /** Runs `EXPLORATION` offers. Without it, exploration fails honestly. */
+  readonly explorationRunner?: ExplorationJobRunner;
+  /** Fires exactly once per job, whatever the ending was. */
+  readonly onJobFinished?: (info: JobFinishedInfo) => void;
   readonly testSteps?: number;
   readonly testStepDelayMs?: number;
   readonly now?: () => number;
@@ -41,6 +81,11 @@ export interface TaskExecutorOptions {
 }
 
 type StopReason = 'cancel' | 'pause' | 'superseded' | 'fenced' | 'timeout' | 'shutdown';
+
+interface StartWaiter {
+  readonly resolve: (outcome: JobStartOutcome) => void;
+  timer: NodeJS.Timeout | null;
+}
 
 interface ActiveJob {
   readonly key: string;
@@ -51,6 +96,8 @@ interface ActiveJob {
   leaseExpiresAt: number;
   stopReason: StopReason | null;
   settled: boolean;
+  outcome: JobOutcome | null;
+  outcomeError: string | null;
   lastProgressAt: number;
   lastPercentSent: number;
   pendingProgress: { percent: number; message: string } | null;
@@ -61,6 +108,7 @@ interface ActiveJob {
 
 const DEFAULT_MAX_CONCURRENT_JOBS = 1;
 const DEFAULT_MAX_JOB_DURATION_MS = 120_000;
+const DEFAULT_EXPLORATION_MAX_DURATION_MS = 10 * 60_000;
 const DEFAULT_PROGRESS_INTERVAL_MS = 1_000;
 const DEFAULT_CHECKPOINT_MAX_BYTES = 16 * 1024;
 const MIN_RENEW_INTERVAL_MS = 1_000;
@@ -78,9 +126,11 @@ const MAX_ERROR_LENGTH = 2_000;
 export class TaskExecutor {
   private readonly maxConcurrentJobs: number;
   private readonly maxJobDurationMs: number;
+  private readonly explorationMaxDurationMs: number;
   private readonly progressIntervalMs: number;
   private readonly leaseRenewIntervalMs: number | null;
   private readonly checkpointMaxBytes: number;
+  private readonly explorationRunner: ExplorationJobRunner | null;
   private readonly testSteps: number | undefined;
   private readonly testStepDelayMs: number | undefined;
   private readonly now: () => number;
@@ -89,17 +139,25 @@ export class TaskExecutor {
   private readonly running = new Map<string, ActiveJob>();
   private readonly runs = new Map<string, Promise<void>>();
   private readonly queued: AgentTaskOfferMessage[] = [];
+  /** Tasks this process has accepted a lease for, used by `waitForJobStarted`. */
+  private readonly startedTaskIds = new Set<string>();
+  private readonly startWaiters = new Map<string, StartWaiter[]>();
   private shuttingDown = false;
 
   constructor(private readonly options: TaskExecutorOptions) {
     this.maxConcurrentJobs = clampInt(options.maxConcurrentJobs ?? DEFAULT_MAX_CONCURRENT_JOBS, 1, 16);
     this.maxJobDurationMs = Math.max(1, options.maxJobDurationMs ?? DEFAULT_MAX_JOB_DURATION_MS);
+    this.explorationMaxDurationMs = Math.max(
+      1,
+      options.explorationMaxDurationMs ?? DEFAULT_EXPLORATION_MAX_DURATION_MS,
+    );
     this.progressIntervalMs = Math.max(0, options.progressIntervalMs ?? DEFAULT_PROGRESS_INTERVAL_MS);
     this.leaseRenewIntervalMs = options.leaseRenewIntervalMs ?? null;
     this.checkpointMaxBytes = Math.max(
       256,
       options.checkpointMaxBytes ?? DEFAULT_CHECKPOINT_MAX_BYTES,
     );
+    this.explorationRunner = options.explorationRunner ?? null;
     this.testSteps = options.testSteps;
     this.testStepDelayMs = options.testStepDelayMs;
     this.now = options.now ?? Date.now;
@@ -117,6 +175,32 @@ export class TaskExecutor {
 
   public getQueuedJobCount(): number {
     return this.queued.length;
+  }
+
+  /**
+   * Resolves once this process has begun executing `taskId`, or with
+   * `'timeout'` when no offer arrives within `timeoutMs`.
+   *
+   * This bounds the handoff only, never the work: a crawl of a heavy site
+   * legitimately takes minutes, and its own limits decide when to give up. The
+   * already-started set is checked first because an offer can be acknowledged
+   * before the caller learns the task id, so a bare timer would race.
+   */
+  public waitForJobStarted(taskId: string, timeoutMs: number): Promise<JobStartOutcome> {
+    if (this.startedTaskIds.has(taskId)) return Promise.resolve('started');
+
+    return new Promise<JobStartOutcome>((resolve) => {
+      const waiter: StartWaiter = { resolve, timer: null };
+      waiter.timer = setTimeout(
+        () => this.settleStartWaiter(taskId, waiter, 'timeout'),
+        Math.max(0, timeoutMs),
+      );
+      waiter.timer.unref?.();
+
+      const waiters = this.startWaiters.get(taskId) ?? [];
+      waiters.push(waiter);
+      this.startWaiters.set(taskId, waiters);
+    });
   }
 
   /** Accepts an offer. Duplicate offers for the same lease are acknowledged twice. */
@@ -171,7 +255,16 @@ export class TaskExecutor {
   public handleNack(message: AgentTaskNackMessage): void {
     // A retryable rejection is a transient action failure; keep executing and
     // let the next progress frame or renewal retry. Fencing is final.
-    if (message.retryable) return;
+    if (message.retryable) {
+      this.logger.debug(
+        `Task ${message.taskId}: ${message.code} — ${message.message} (retryable, still running).`,
+      );
+      return;
+    }
+
+    this.logger.warn(
+      `Task ${message.taskId} rejected by the control plane: ${message.code} — ${message.message}`,
+    );
 
     for (const job of this.running.values()) {
       if (job.taskId !== message.taskId) continue;
@@ -188,6 +281,22 @@ export class TaskExecutor {
     }
   }
 
+  /**
+   * Fails every in-flight job with an operator-supplied reason, then stops it.
+   *
+   * `shutdown()` alone leaves the server to reclaim the task when the lease
+   * expires, which is right for an abrupt exit but wrong for Ctrl+C: the
+   * operator deliberately stopped the run, and the task history should say so
+   * immediately instead of waiting out the lease.
+   */
+  public failActiveJobs(reason: string): void {
+    for (const job of [...this.running.values()]) {
+      if (job.settled) continue;
+      this.sendFailure(job, reason);
+      this.stop(job, 'shutdown');
+    }
+  }
+
   /** Stops everything and waits for in-flight jobs to unwind. */
   public async shutdown(): Promise<void> {
     this.shuttingDown = true;
@@ -200,6 +309,43 @@ export class TaskExecutor {
     await Promise.allSettled([...this.runs.values()]);
   }
 
+  /** Records a start and wakes anyone watching for this task. */
+  private noteJobStarted(taskId: string): void {
+    this.startedTaskIds.add(taskId);
+
+    const waiters = this.startWaiters.get(taskId);
+    if (!waiters) return;
+    this.startWaiters.delete(taskId);
+
+    for (const waiter of waiters) {
+      if (waiter.timer) {
+        clearTimeout(waiter.timer);
+        waiter.timer = null;
+      }
+      waiter.resolve('started');
+    }
+  }
+
+  private settleStartWaiter(
+    taskId: string,
+    waiter: StartWaiter,
+    outcome: JobStartOutcome,
+  ): void {
+    if (waiter.timer) {
+      clearTimeout(waiter.timer);
+      waiter.timer = null;
+    }
+
+    const waiters = this.startWaiters.get(taskId);
+    if (waiters) {
+      const index = waiters.indexOf(waiter);
+      if (index >= 0) waiters.splice(index, 1);
+      if (waiters.length === 0) this.startWaiters.delete(taskId);
+    }
+
+    waiter.resolve(outcome);
+  }
+
   private start(offer: AgentTaskOfferMessage): void {
     const job: ActiveJob = {
       key: this.jobKey(offer.task.id, offer.leaseId),
@@ -210,6 +356,8 @@ export class TaskExecutor {
       leaseExpiresAt: offer.leaseExpiresAt,
       stopReason: null,
       settled: false,
+      outcome: null,
+      outcomeError: null,
       lastProgressAt: 0,
       lastPercentSent: 0,
       pendingProgress: null,
@@ -219,12 +367,13 @@ export class TaskExecutor {
     };
 
     this.running.set(job.key, job);
+    this.noteJobStarted(job.taskId);
     this.sendAck(offer);
     this.startRenewal(job);
 
     job.timeoutTimer = setTimeout(() => {
       this.stop(job, 'timeout');
-    }, this.maxJobDurationMs);
+    }, this.jobDurationLimitMs(offer.task.jobType));
     job.timeoutTimer.unref?.();
 
     this.logger.info(
@@ -239,41 +388,59 @@ export class TaskExecutor {
 
   private async execute(job: ActiveJob): Promise<void> {
     try {
-      if (job.offer.task.jobType !== 'TEST') {
-        this.sendFailure(
-          job,
-          `Job type ${job.offer.task.jobType} is not executable by this agent build. ` +
-            'Isolated browser exploration is scheduled for Milestone 4.',
+      const jobType = job.offer.task.jobType;
+
+      if (jobType === 'TEST') {
+        const result = await runTestJob(this.jobContext(job), {
+          steps: this.testSteps,
+          stepDelayMs: this.testStepDelayMs,
+        });
+
+        if (job.stopReason !== null) return;
+
+        this.sendCompletion(job, {
+          jobType,
+          steps: result.steps,
+          completedSteps: result.completedSteps,
+          durationMs: result.durationMs,
+        });
+        this.logger.info(`Task ${job.taskId} completed in ${result.durationMs}ms.`);
+        return;
+      }
+
+      if (jobType === 'EXPLORATION') {
+        if (!this.explorationRunner) {
+          this.sendFailure(
+            job,
+            'This agent build has no exploration runner installed, so it cannot execute EXPLORATION jobs.',
+          );
+          return;
+        }
+
+        const startedAt = this.now();
+        const summary = await this.explorationRunner(this.jobContext(job), job.offer.task);
+        if (job.stopReason !== null) return;
+
+        this.sendCompletion(job, {
+          jobType,
+          durationMs: this.now() - startedAt,
+          ...summary,
+        });
+        this.logger.info(
+          `Exploration task ${job.taskId} completed in ${this.now() - startedAt}ms.`,
         );
         return;
       }
 
-      const result = await runTestJob(this.jobContext(job), {
-        steps: this.testSteps,
-        stepDelayMs: this.testStepDelayMs,
-      });
-
-      if (job.stopReason !== null) return;
-
-      const message: AgentTaskCompleteMessage = {
-        ...this.base(),
-        type: 'task.complete',
-        taskId: job.taskId,
-        leaseId: job.leaseId,
-        summary: {
-          jobType: job.offer.task.jobType,
-          steps: result.steps,
-          completedSteps: result.completedSteps,
-          durationMs: result.durationMs,
-        },
-      };
-      this.send(message);
-      this.logger.info(`Task ${job.taskId} completed in ${result.durationMs}ms.`);
+      this.sendFailure(
+        job,
+        `Job type ${String(jobType)} is not executable by this agent build.`,
+      );
     } catch (err) {
       if (job.stopReason === 'timeout') {
         this.sendFailure(
           job,
-          `Job exceeded the local ${this.maxJobDurationMs}ms execution limit.`,
+          `Job exceeded the local ${this.jobDurationLimitMs(job.offer.task.jobType)}ms execution limit.`,
         );
         return;
       }
@@ -285,12 +452,30 @@ export class TaskExecutor {
     }
   }
 
-  private jobContext(job: ActiveJob): {
-    signal: AbortSignal;
-    reportProgress: (percent: number, message: string) => void;
-    checkpoint: (label: string, state: Record<string, unknown>) => void;
-    sleep: (ms: number) => Promise<void>;
-  } {
+  private sendCompletion(job: ActiveJob, summary: Record<string, unknown>): void {
+    const message: AgentTaskCompleteMessage = {
+      ...this.base(),
+      type: 'task.complete',
+      taskId: job.taskId,
+      leaseId: job.leaseId,
+      summary,
+    };
+    if (!this.send(message)) {
+      // Silently claiming success while the report never left the process is
+      // the worst possible failure mode; make it visible.
+      this.logger.warn(
+        `Could not report completion for task ${job.taskId}: the transport is closed. ` +
+          'The lease will expire and the queue will decide what happens next.',
+      );
+    }
+    if (job.outcome === null) job.outcome = 'completed';
+  }
+
+  private jobDurationLimitMs(jobType: string): number {
+    return jobType === 'EXPLORATION' ? this.explorationMaxDurationMs : this.maxJobDurationMs;
+  }
+
+  private jobContext(job: ActiveJob): JobExecutionContext {
     return {
       signal: job.controller.signal,
       reportProgress: (percent, message) => this.reportProgress(job, percent, message),
@@ -415,8 +600,17 @@ export class TaskExecutor {
       leaseId: job.leaseId,
       error: error.slice(0, MAX_ERROR_LENGTH),
     };
-    this.send(message);
+    if (!this.send(message)) {
+      this.logger.warn(
+        `Could not report failure for task ${job.taskId}: the transport is closed. ` +
+          'The lease will expire and the queue will decide what happens next.',
+      );
+    }
     this.logger.warn(`Task ${job.taskId} failed: ${message.error}`);
+    if (job.outcome === null) {
+      job.outcome = 'failed';
+      job.outcomeError = message.error;
+    }
   }
 
   private startRenewal(job: ActiveJob): void {
@@ -471,6 +665,20 @@ export class TaskExecutor {
 
     this.running.delete(job.key);
     this.runs.delete(job.key);
+
+    try {
+      this.options.onJobFinished?.({
+        taskId: job.taskId,
+        leaseId: job.leaseId,
+        jobType: job.offer.task.jobType,
+        outcome: job.outcome ?? 'stopped',
+        stopReason: job.stopReason,
+        error: job.outcomeError,
+      });
+    } catch (err) {
+      this.logger.warn(`onJobFinished listener failed: ${(err as Error).message}`);
+    }
+
     this.pump();
   }
 

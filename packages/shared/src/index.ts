@@ -961,7 +961,10 @@ export interface ExplorationTask {
   readonly id: string;
   /** Tenant isolation boundary. */
   readonly workspaceId: string;
-  readonly createdByUserId: string;
+  /** Operator who requested the task; null when an agent requested it itself. */
+  readonly createdByUserId: string | null;
+  /** Agent that requested the task from its own CLI; null for operator tasks. */
+  readonly createdByAgentId: string | null;
   readonly name: string;
   readonly startUrl: string;
   readonly jobType: ExplorationJobType;

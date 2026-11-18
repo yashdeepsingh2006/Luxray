@@ -1,6 +1,9 @@
 import type {
   AgentArchitecture,
   AgentPlatform,
+  ExplorationJobType,
+  ExplorationTask,
+  ExplorationTaskScope,
   LoginResponse,
   RegisterAgentResponse,
 } from '@luxray/shared';
@@ -121,5 +124,34 @@ export function registerAgent(
     `${normalizeBaseUrl(apiUrl)}/v1/workspaces/${encodeURIComponent(workspaceId)}/agents/register`,
     payload,
     accessToken,
+  );
+}
+
+export interface CreateAgentTaskPayload {
+  readonly startUrl: string;
+  readonly jobType?: ExplorationJobType;
+  readonly name?: string;
+  readonly scope?: ExplorationTaskScope;
+  readonly maxAttempts?: number;
+}
+
+/**
+ * Asks the control plane to run a URL the operator typed in the terminal.
+ *
+ * Authenticated with the agent token rather than a user session: the machine
+ * issuing the command may not have one, and the task it creates is leased to
+ * that same agent in the same request.
+ */
+export function createAgentExplorationTask(
+  fetchImpl: FetchLike,
+  apiUrl: string,
+  agentToken: string,
+  payload: CreateAgentTaskPayload,
+): Promise<{ task: ExplorationTask }> {
+  return postJson<{ task: ExplorationTask }>(
+    fetchImpl,
+    `${normalizeBaseUrl(apiUrl)}/v1/agent/tasks/explore`,
+    payload,
+    agentToken,
   );
 }

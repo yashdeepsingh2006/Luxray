@@ -1,0 +1,24 @@
+{
+  "name": "@luxray/exploration-worker",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Isolated browser execution and deterministic site discovery for Luxray",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -b tsconfig.build.json",
+    "clean": "tsc -b tsconfig.build.json --clean",
+    "test": "node --experimental-strip-types --test test/**/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@luxray/capture-worker": "workspace:*",
+    "@luxray/shared": "workspace:*",
+    "playwright": "^1.51.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "typescript": "^5.7.3"
+  }
+}

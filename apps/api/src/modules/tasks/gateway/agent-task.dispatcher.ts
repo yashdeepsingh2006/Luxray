@@ -126,6 +126,8 @@ export class AgentTaskDispatcher implements AgentTaskHandler, OnModuleInit, OnMo
           message.taskId,
           message.leaseId,
           'COMPLETED',
+          undefined,
+          message.summary,
         );
         this.logger.log(`Task ${task.id} completed by agent ${agent.id}.`);
         return;

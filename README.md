@@ -183,6 +183,16 @@ optional `Idempotency-Key` header makes creation safe to retry: replaying the
 same key with the same definition returns the original task, a different
 definition returns `409`. Keys are unique per workspace.
 
+**Agent-initiated tasks.** An agent can create work for itself without a
+dashboard in the loop. `POST /v1/agent/tasks/explore` (also under `/api/v1/...`)
+authenticates with the agent token (`Authorization: Bearer lux_agt_...`) instead
+of a user JWT and creates an `EXPLORATION` task already assigned to the caller.
+The body accepts `startUrl` (required), `name`, `scope`, and `maxAttempts`.
+There is no `agentId` field: the caller is always the assignee, so an agent
+cannot queue work onto another machine. Such tasks record `createdByAgentId`
+with a null `createdByUserId`; dashboard-created tasks are the reverse, and a
+database `CHECK` enforces that every row has exactly one origin.
+
 **Two independent state machines.** Exploration status is
 `QUEUED → INITIALIZING → RUNNING → COMPLETED | FAILED | CANCELLED`, plus
 `PAUSED` and `WAITING_FOR_AUTHENTICATION`. Processing status is
@@ -204,13 +214,14 @@ handoff, and an agent that never appears simply lets it expire.
 get a monotonic integer under a row lock, so two events in the same millisecond
 still have a stable order.
 
-**Job types and the M3 boundary.** `TEST` is the only executable job type in
-this milestone. It is a deterministic, network-free sequence that exercises
-dispatch, leases, progress, checkpointing, cancellation and timeouts end to end.
-`EXPLORATION` tasks are accepted and dispatched, but the shipped agent fails
-them with an explicit "scheduled for Milestone 4" message instead of pretending
-to crawl. A task is only `COMPLETED` when the agent actually completed the job;
-browser execution arrives with the isolated worker in M4.
+**Job types.** `TEST` is a deterministic, network-free sequence that exercises
+dispatch, leases, progress, checkpointing, cancellation and timeouts end to end;
+it remains for protocol work. `EXPLORATION` executes a real crawl in an isolated
+browser: one fresh `BrowserContext` per task, breadth-first discovery over
+canonicalized in-scope links, structural DOM dedupe, page/depth/time limits, and
+network capture through the same CDP engine the capture worker uses. A task is
+`COMPLETED` only when the crawl finished; a failed run is `FAILED` with the
+error recorded on the event.
 
 **Agent execution channel.** Agents receive work over the authenticated
 WebSocket they already use for heartbeats (`/v1/agent/socket`), not by polling
@@ -277,11 +288,12 @@ run). Stop it with `Ctrl+C`.
 ### Tests
 
 ```bash
-pnpm --filter @luxray/api test      # unit tests, no database required
+pnpm --filter @luxray/api test                 # unit tests, no database required
 pnpm --filter @luxray/agent-cli test
+pnpm --filter @luxray/exploration-worker test  # includes a real-Chromium crawl
 
 # Integration tests use a SEPARATE database: the suite truncates its tables.
-docker exec luxray-pg psql -U luxray -d postgres -c 'create database luxray_test'
+docker exec luxray-postgres psql -U luxray -d postgres -c 'create database luxray_test'
 TEST_DATABASE_URL=postgres://luxray:luxray@localhost:5433/luxray_test \
   pnpm --filter @luxray/api test
 ```
@@ -298,6 +310,104 @@ Build all packages:
 pnpm run build
 ```
 
+### Exploring from the terminal
+
+The shortest path to a real crawl. `explore` creates an `EXPLORATION` task
+through the agent API, connects to the gateway, claims the lease it was just
+issued, and crawls. The API must be running; the dashboard is only a viewer.
+
+```bash
+npx luxray-agent explore https://example.com
+```
+
+| Flag | Default | Purpose |
+| --- | --- | --- |
+| `--max-pages <n>` | 25 | Pages to visit in this run (1-1000) |
+| `--max-depth <n>` | 2 | Link depth from the start URL (0-10) |
+| `--allowed-domains <a,b>` | the start URL host | In-scope hostnames, replacing the default |
+| `--include-subdomains` | off | Treat subdomains of the allowed domains as in scope |
+| `--out <dir>` | `~/.luxray/runs` | Artifact root |
+| `--headed` | off | Show the browser window |
+| `--include-secrets` | off | Keep `Authorization`/`Cookie` headers in artifacts |
+| `--max-job-ms <ms>` | 600000 | Hard limit for the whole run |
+| `--login-url <url>` | the start URL | Page that renders the sign-in form |
+| `--username <name>` | prompt | Site username or email |
+| `--password-stdin` | off | Read the site password from stdin |
+| `--auth-timeout-ms <ms>` | 30000 | How long the site gets to accept the form |
+| `--auth-state <file>` | none | Reuse a saved session instead of signing in |
+| `--save-auth-state <file>` | none | Write the session to a file after signing in |
+| `--no-auth` | off | Never ask for a site sign-in |
+| `--name <name>` | derived from the URL | Task name shown in the dashboard |
+
+The crawl is deterministic: breadth-first over canonicalized links (fragment,
+default port, trailing slash, tracking parameters, and query order normalized),
+one fresh `BrowserContext` per task, and a structural DOM fingerprint so the
+second page rendered from the same template is recorded as a duplicate and its
+links are not followed. Scope is enforced on every discovered link, not just the
+start URL; known cloud metadata endpoints are refused outright.
+
+Artifacts are written to `<out>/<taskId>/` as `run.json` (summary and limits),
+`pages.json` (one entry per visit, including duplicates and failures), and
+`transactions.json` (captured requests and responses). Credential-bearing
+headers are replaced with `[redacted]` unless `--include-secrets` is passed, and
+response bodies are capped by a global byte budget. A site password you typed is
+scrubbed even with `--include-secrets`: a secret is never evidence worth keeping.
+Uploading these artifacts to the cloud is Milestone 6; for now they stay on the
+machine that ran the crawl.
+
+The command waits 90 seconds for the API to hand it the task it just created;
+after that handoff, the crawl runs until it finishes or until `--max-job-ms`. A
+slow site is not an error: a run that took two minutes is reported as the run it
+was, with its real duration and page count.
+
+#### Signing in to a site
+
+On a terminal, `explore` asks whether to sign in before it crawls:
+
+```
+Sign in to www.example.com before crawling? [y/N]: y
+Username or email: ada@example.com
+Site password:
+```
+
+The password is read with echo disabled. Pass `--login-url`, `--username` and
+`--password-stdin` (or set `LUXRAY_SITE_USERNAME` / `LUXRAY_SITE_PASSWORD`) to
+skip the prompts; `--no-auth`, or running without a TTY, means an anonymous
+crawl. If you decline, nothing is different from a normal public crawl.
+
+Credentials never leave the machine: they are not sent to the API, not written
+to Postgres, and scrubbed from the artifacts. The task summary records only that
+the run was authenticated:
+
+```json
+"authentication": {
+  "strategy": "form",
+  "loginUrl": "https://www.example.com/login",
+  "finalUrl": "https://www.example.com/home",
+  "cookies": 2
+}
+```
+
+The sign-in runs on its own page before the crawl page exists, so the credential
+`POST` is never attributed to a page or captured in `transactions.json`. If the
+form is not accepted within `--auth-timeout-ms`, the run fails immediately with
+`The sign-in form ... did not accept the credentials` instead of crawling the
+login wall; no artifacts are written.
+
+For a captcha, two-factor prompt, or device approval, run `--headed`: the
+browser window stays visible and the command waits for you to press Enter once
+you are signed in. To avoid signing in on every run, add
+`--save-auth-state <file>` and then pass `--auth-state <file>` next time; the
+file holds live session cookies, so treat it like a password.
+
+Credentials are bound to the task this command created. Another task already
+queued for the same agent — for example, one left by an earlier failed run —
+never inherits your session.
+
+`Ctrl+C` sends `task.fail` with `Stopped by the operator (Ctrl+C).` before
+disconnecting, so a run you interrupt is recorded as failed rather than left to
+expire on its lease.
+
 ### Running the execution agent
 
 ```bash
@@ -307,15 +417,20 @@ LUXRAY_WS_URL=ws://127.0.0.1:4001/v1/agent/socket \
   node packages/agent-cli/dist/bin/luxray-agent.js start
 ```
 
-The agent connects, replays any pending offer, and executes `TEST` jobs with the
-server-issued lease as the only authority. Local resource limits are flags:
+The agent connects, replays any pending offer, and executes `EXPLORATION` jobs
+with the server-issued lease as the only authority. Dashboard-assigned crawls run
+in the same isolated browser worker as `explore`. Local resource limits are
+flags:
 
 | Flag | Default | Purpose |
 | --- | --- | --- |
 | `--max-jobs <n>` | 1 | Concurrent jobs this agent runs |
-| `--max-job-ms <ms>` | 120000 | Local per-job limit; exceeding it fails the task |
+| `--max-job-ms <ms>` | 120000 | Local per-job limit for `TEST`; exceeding it fails the task |
+| `--max-exploration-ms <ms>` | 600000 | Local per-crawl limit for `EXPLORATION` |
 | `--progress-interval-ms <ms>` | 1000 | Minimum gap between progress frames |
 | `--lease-renew-ms <ms>` | one third of the lease | Explicit renewal interval |
+| `--out <dir>` | `~/.luxray/runs` | Artifact root for dashboard-assigned crawls |
+| `--headed` | off | Show the browser window while crawling |
 | `--test-steps <n>` | 5 | Steps in the M3 `TEST` job |
 | `--test-step-delay-ms <ms>` | 200 | Per-step delay; useful for cancellation tests |
 
@@ -327,9 +442,10 @@ A paused job is stopped locally, not reported: the server already moved the task
 to `PAUSED` and cleared its lease, so any frame the agent still sends is fenced
 and answered with `task.nack`. `resume` returns the task to `QUEUED` without
 consuming an attempt (a pause is not a failure), and the work resumes only when
-the task is assigned a fresh lease. That re-run starts from the beginning —
-Milestone 3 records checkpoints as durable evidence, it does not yet resume a
-job midway from the last checkpoint.
+the task is assigned a fresh lease. That re-run starts from the beginning:
+checkpoints are durable evidence (a crawl records one every few pages), not yet a
+resume point. An interrupted crawl inspects its own `run.json` from the previous
+attempt at your discretion; the agent does not read it back automatically.
 
 ### Running the Capture Worker
 

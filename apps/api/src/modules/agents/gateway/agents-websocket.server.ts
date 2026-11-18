@@ -58,6 +58,12 @@ export function isAgentTaskClientMessage(msg: AgentProtocolMessage): msg is Agen
   return AGENT_TASK_CLIENT_TYPES.has(msg.type);
 }
 
+/** Identity established by `agent.hello`, scoped to one socket. */
+interface AuthenticatedAgent {
+  readonly id: string;
+  readonly workspaceId: string;
+}
+
 @Injectable()
 export class AgentsWebSocketServer implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(AgentsWebSocketServer.name);
@@ -204,7 +210,7 @@ export class AgentsWebSocketServer implements OnModuleInit, OnModuleDestroy {
 
   private handleRawConnection(ws: WebSocket, req: IncomingMessage): void {
     const connectionId = crypto.randomUUID();
-    let authenticatedAgentId: string | null = null;
+    let authenticatedAgent: AuthenticatedAgent | null = null;
     let handshakeInFlight = false;
     const socketMessageHistory: number[] = [];
 
@@ -213,7 +219,7 @@ export class AgentsWebSocketServer implements OnModuleInit, OnModuleDestroy {
     }
 
     const authTimeout = setTimeout(() => {
-      if (!authenticatedAgentId) {
+      if (!authenticatedAgent) {
         this.sendError(ws, 'HANDSHAKE_TIMEOUT', 'Authentication handshake timed out.', true);
         ws.close(4008, 'Handshake Timeout');
       }
@@ -258,13 +264,13 @@ export class AgentsWebSocketServer implements OnModuleInit, OnModuleDestroy {
       }
 
       // Only agent.hello is permitted before authentication.
-      if (!authenticatedAgentId && msg.type !== 'agent.hello') {
+      if (!authenticatedAgent && msg.type !== 'agent.hello') {
         this.sendError(ws, 'UNAUTHENTICATED', 'Must send agent.hello before any other messages.', true);
         ws.close(4401, 'Unauthorized');
         return;
       }
 
-      if (authenticatedAgentId && msg.type === 'agent.hello') {
+      if (authenticatedAgent && msg.type === 'agent.hello') {
         this.sendError(ws, 'ALREADY_AUTHENTICATED', 'Socket is already authenticated.');
         return;
       }
@@ -279,9 +285,9 @@ export class AgentsWebSocketServer implements OnModuleInit, OnModuleDestroy {
         }
         handshakeInFlight = true;
         try {
-          const agentId = await this.handleHello(ws, connectionId, msg);
-          if (agentId) {
-            authenticatedAgentId = agentId;
+          const agent = await this.handleHello(ws, connectionId, msg);
+          if (agent) {
+            authenticatedAgent = agent;
             clearTimeout(authTimeout);
           }
         } finally {
@@ -290,7 +296,7 @@ export class AgentsWebSocketServer implements OnModuleInit, OnModuleDestroy {
         return;
       }
 
-      if (!authenticatedAgentId) return;
+      if (!authenticatedAgent) return;
 
       try {
         // Frames on one authenticated socket are an ordered stream: an agent
@@ -298,9 +304,9 @@ export class AgentsWebSocketServer implements OnModuleInit, OnModuleDestroy {
         // Running those handlers concurrently lets the terminal report read a
         // pre-acknowledgement status and then fail its conditional update,
         // leaving the task stuck in RUNNING. Serialize per connection.
-        const agentId = authenticatedAgentId;
+        const agent = authenticatedAgent;
         await this.enqueueInbound(connectionId, () =>
-          this.handleMessage(ws, connectionId, agentId, msg),
+          this.handleMessage(ws, connectionId, agent, msg),
         );
       } catch (err) {
         this.logger.error(`Error processing message: ${(err as Error).message}`);
@@ -312,8 +318,8 @@ export class AgentsWebSocketServer implements OnModuleInit, OnModuleDestroy {
     ws.on('close', (code, reason) => {
       clearTimeout(authTimeout);
       this.inboundChains.delete(connectionId);
-      if (authenticatedAgentId) {
-        this.handleDisconnection(authenticatedAgentId, connectionId, code, reason.toString());
+      if (authenticatedAgent) {
+        this.handleDisconnection(authenticatedAgent.id, connectionId, code, reason.toString());
       }
     });
 
@@ -343,10 +349,11 @@ export class AgentsWebSocketServer implements OnModuleInit, OnModuleDestroy {
   private async handleMessage(
     ws: WebSocket,
     connectionId: string,
-    agentId: string,
+    agent: AuthenticatedAgent,
     msg: AgentProtocolMessage,
-  ): Promise<void> {    if (isAgentTaskClientMessage(msg)) {
-      await this.handleTaskMessage(ws, connectionId, agentId, msg);
+  ): Promise<void> {
+    if (isAgentTaskClientMessage(msg)) {
+      await this.handleTaskMessage(ws, agent, msg);
       return;
     }
 
@@ -369,16 +376,20 @@ export class AgentsWebSocketServer implements OnModuleInit, OnModuleDestroy {
    * Validates transport-level identity, then delegates every lease decision to
    * the task channel. Errors become a `task.nack`, which the agent uses to
    * stop execution when it has been fenced out.
+   *
+   * Identity comes from this socket's completed handshake, not from the live
+   * connection registry: inbound frames are serialized through a promise chain,
+   * so a terminal report can still be queued when the peer's close frame is
+   * processed. Consulting `activeConnections` there rejected an already
+   * authenticated completion as UNAUTHENTICATED and left the task RUNNING. The
+   * lease token, validated against the stored row, is the real authority.
    */
   private async handleTaskMessage(
     ws: WebSocket,
-    connectionId: string,
-    authenticatedAgentId: string,
+    agent: AuthenticatedAgent,
     msg: AgentTaskClientMessage,
   ): Promise<void> {
-    const active = this.activeConnections.get(authenticatedAgentId);
-
-    if (!active || active.connectionId !== connectionId || msg.agentId !== authenticatedAgentId) {
+    if (msg.agentId !== agent.id) {
       this.sendTaskNack(ws, msg, 'UNAUTHENTICATED', 'Task message rejected for this connection.', false);
       return;
     }
@@ -390,7 +401,7 @@ export class AgentsWebSocketServer implements OnModuleInit, OnModuleDestroy {
 
     try {
       await this.taskHandler.handleTaskMessage(
-        { id: active.agentId, workspaceId: active.workspaceId },
+        { id: agent.id, workspaceId: agent.workspaceId },
         msg,
       );
     } catch (err) {
@@ -417,6 +428,13 @@ export class AgentsWebSocketServer implements OnModuleInit, OnModuleDestroy {
     message: string,
     retryable: boolean,
   ): void {
+    // A rejected frame is the only trace of a task action that did not apply.
+    // Without this line a dropped completion leaves the task RUNNING with
+    // nothing in the log to explain it.
+    this.logger.warn(
+      `Rejected ${msg.type} for task ${msg.taskId}: ${code} — ${message}`,
+    );
+
     const nack: AgentTaskNackMessage = {
       type: 'task.nack',
       version: '1.0',
@@ -457,7 +475,7 @@ export class AgentsWebSocketServer implements OnModuleInit, OnModuleDestroy {
     ws: WebSocket,
     connectionId: string,
     msg: { agentId?: unknown; token?: unknown },
-  ): Promise<string | null> {
+  ): Promise<AuthenticatedAgent | null> {
     const agentId = typeof msg.agentId === 'string' ? msg.agentId : '';
     const token = typeof msg.token === 'string' ? msg.token : '';
 
@@ -526,7 +544,7 @@ export class AgentsWebSocketServer implements OnModuleInit, OnModuleDestroy {
         });
       }
 
-      return agent.id;
+      return { id: agent.id, workspaceId: agent.workspaceId };
     } catch (err) {
       this.logger.warn(`Authentication failed for agent ${agentId}: ${(err as Error).message}`);
       this.sendError(ws, 'UNAUTHORIZED', (err as Error).message, true);

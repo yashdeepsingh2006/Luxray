@@ -209,6 +209,25 @@ export const MIGRATIONS: readonly Migration[] = [
           ));
     `,
   },
+  {
+    id: '004_agent_initiated_tasks',
+    sql: `
+      -- A task can now be requested by the local agent itself (terminal-first
+      -- exploration), which has no user identity on that machine.
+      ALTER TABLE exploration_tasks
+        ALTER COLUMN created_by_user_id DROP NOT NULL,
+        ADD COLUMN created_by_agent_id text REFERENCES agents(id);
+
+      -- Exactly one origin must be recorded: an operator or an agent.
+      ALTER TABLE exploration_tasks
+        ADD CONSTRAINT exploration_tasks_origin_chk
+          CHECK ((created_by_user_id IS NULL) <> (created_by_agent_id IS NULL));
+
+      CREATE INDEX exploration_tasks_created_by_agent_idx
+        ON exploration_tasks (created_by_agent_id)
+        WHERE created_by_agent_id IS NOT NULL;
+    `,
+  },
 ];
 
 export interface AgentRow {
@@ -280,7 +299,8 @@ export function toMembershipRecord(row: MembershipRow): MembershipRecord {
 export interface ExplorationTaskRow {
   readonly id: string;
   readonly workspace_id: string;
-  readonly created_by_user_id: string;
+  readonly created_by_user_id: string | null;
+  readonly created_by_agent_id: string | null;
   readonly name: string;
   readonly start_url: string;
   readonly job_type: string;

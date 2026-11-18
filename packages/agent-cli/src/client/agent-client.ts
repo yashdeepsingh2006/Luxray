@@ -416,8 +416,14 @@ export class AgentClient {
 
   /**
    * Gracefully stops the agent connection and notifies cloud.
+   *
+   * Resolves once the socket has actually closed, not when closing was
+   * requested. A job's terminal frame (a completion or a failure) may still be
+   * in the send buffer, and the peer processes frames in order: waiting for the
+   * close handshake means the report was delivered before this process exits
+   * and claims the run ended.
    */
-  public disconnect(): void {
+  public async disconnect(timeoutMs = 1_000): Promise<void> {
     this.isIntentionallyClosed = true;
     this.state = 'stopped';
 
@@ -428,23 +434,41 @@ export class AgentClient {
 
     this.stopHeartbeatLoop();
 
-    if (this.ws) {
-      // Send a graceful goodbye status before closing if socket is open
-      if (this.ws.readyState === WebSocket.OPEN) {
-        const goodbyePayload: AgentStatusMessage = {
-          type: 'agent.status',
-          version: '1.0',
-          agentId: this.agentId,
-          status: 'DISCONNECTED',
-          timestamp: Date.now(),
-        };
-        try {
-          this.ws.send(JSON.stringify(goodbyePayload));
-        } catch {}
-      }
+    const ws = this.ws;
+    this.ws = null;
+    if (!ws) return;
 
-      this.ws.close(1000, 'Agent Stopped Manually');
-      this.ws = null;
+    // Send a graceful goodbye status before closing if socket is open
+    if (ws.readyState === WebSocket.OPEN) {
+      const goodbyePayload: AgentStatusMessage = {
+        type: 'agent.status',
+        version: '1.0',
+        agentId: this.agentId,
+        status: 'DISCONNECTED',
+        timestamp: Date.now(),
+      };
+      try {
+        ws.send(JSON.stringify(goodbyePayload));
+      } catch {}
     }
+
+    if (ws.readyState === WebSocket.CLOSED) return;
+
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, timeoutMs);
+      timer.unref?.();
+
+      ws.once('close', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+
+      try {
+        ws.close(1000, 'Agent Stopped Manually');
+      } catch {
+        clearTimeout(timer);
+        resolve();
+      }
+    });
   }
 }

@@ -1,11 +1,24 @@
 #!/usr/bin/env node
 import * as os from 'node:os';
 import * as readline from 'node:readline/promises';
+import { existsSync } from 'node:fs';
+import { mkdir } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { CredentialVault, type StoredAgentCredentials } from '../vault/credential-vault.js';
 import { AgentClient } from '../client/agent-client.js';
-import { TaskExecutor } from '../execution/task-executor.js';
+import { TaskExecutor, type JobFinishedInfo } from '../execution/task-executor.js';
+import {
+  createExplorationRunner,
+  type ExploreAuthOptions,
+} from '../execution/exploration-job.js';
+import {
+  DEFAULT_EXPLORATION_LIMITS,
+  ExplorationWorker,
+  type ExplorationOutcome,
+} from '@luxray/exploration-worker';
 import {
   LuxrayApiError,
+  createAgentExplorationTask,
   login,
   registerAgent,
   type FetchLike,
@@ -14,19 +27,35 @@ import type { LoginResponse, AgentPlatform, AgentArchitecture } from '@luxray/sh
 
 const DEFAULT_API_URL = 'http://localhost:4000';
 const DEFAULT_WS_URL = 'ws://127.0.0.1:4001/v1/agent/socket';
+const DEFAULT_EXPLORE_MAX_PAGES = DEFAULT_EXPLORATION_LIMITS.maxPages;
+const DEFAULT_EXPLORE_MAX_DEPTH = DEFAULT_EXPLORATION_LIMITS.maxDepth;
+const DEFAULT_EXPLORE_JOB_MS = 10 * 60_000;
+/** How long to wait for the server to hand over a task we just created. */
+const OFFER_WAIT_MS = 90_000;
 
 const httpFetch: FetchLike = (url, init) => fetch(url, init);
 
-function parseArgs(args: string[]): { command: string; flags: Record<string, string> } {
+function parseArgs(args: string[]): {
+  command: string;
+  flags: Record<string, string>;
+  positionals: string[];
+} {
   const flags: Record<string, string> = {};
+  const positionals: string[] = [];
   let command = 'help';
+  let commandSet = false;
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (!arg) continue;
 
-    if (i === 0 && !arg.startsWith('-')) {
-      command = arg;
+    if (!arg.startsWith('-')) {
+      if (!commandSet) {
+        command = arg;
+        commandSet = true;
+      } else {
+        positionals.push(arg);
+      }
       continue;
     }
 
@@ -39,7 +68,7 @@ function parseArgs(args: string[]): { command: string; flags: Record<string, str
       } else {
         flags[key] = 'true';
       }
-    } else if (arg.startsWith('-')) {
+    } else {
       const key = arg.slice(1);
       const nextArg = args[i + 1];
       if (nextArg && !nextArg.startsWith('-')) {
@@ -51,7 +80,7 @@ function parseArgs(args: string[]): { command: string; flags: Record<string, str
     }
   }
 
-  return { command, flags };
+  return { command, flags, positionals };
 }
 
 function parsePositiveIntFlag(raw: string | undefined, fallback: number, max: number): number {
@@ -156,10 +185,32 @@ Usage:
 Commands:
   register    Authenticate and register this machine with Luxray
   login       Store agent credentials issued elsewhere (dashboard or admin)
+  explore     Crawl a URL now from the terminal (also records it in Luxray)
   start       Start the agent worker and connect to Luxray Cloud
   status      Inspect local registration and connectivity status
   logout      Clear stored credentials from this machine
   help        Show this help message
+
+Options for 'explore':
+  <url>                        Absolute http(s) URL to crawl (required)
+  --max-pages <n>              Page limit for this run (default ${DEFAULT_EXPLORE_MAX_PAGES}, max 1000)
+  --max-depth <n>              Link depth limit (default ${DEFAULT_EXPLORE_MAX_DEPTH}, max 10)
+  --allowed-domains <a,b>      In-scope hostnames (default: the start URL host)
+  --include-subdomains         Allow subdomains of the allowed domains
+  --out <dir>                  Artifact root (default ~/.luxray/runs)
+  --headed                     Show the browser window
+  --include-secrets            Keep auth/cookie headers in artifacts (off by default)
+  --max-job-ms <ms>            Hard run limit (default ${DEFAULT_EXPLORE_JOB_MS})
+  --login-url <url>            Sign-in page (default: the start URL)
+  --username <name>            Site username/email (prompts if omitted)
+  --password-stdin             Read the site password from stdin
+  --auth-timeout-ms <ms>       Time allowed for the site to accept the form (default 30000)
+  --auth-state <file>          Reuse a saved session instead of signing in
+  --save-auth-state <file>     Write the session to a file after signing in
+  --no-auth                    Never prompt for a site sign-in
+  --api <url>                  API base URL (defaults to the stored one)
+  --name <name>                Task name shown in the dashboard
+  --config <path>              Path to credentials file
 
 Options for 'register':
   --workspace <id>     Target Workspace ID (defaults to your only workspace)
@@ -182,9 +233,12 @@ Options for 'start':
   --ws <url>                 Override WebSocket URL
   --config <path>            Path to credentials file
   --max-jobs <n>             Concurrent jobs this agent runs (default 1, max 16)
-  --max-job-ms <ms>          Local execution limit per job (default 120000)
+  --max-job-ms <ms>          Local execution limit per TEST job (default 120000)
+  --max-exploration-ms <ms>  Local execution limit per exploration (default ${DEFAULT_EXPLORE_JOB_MS})
   --progress-interval-ms <ms> Minimum gap between progress frames (default 1000)
   --lease-renew-ms <ms>      Lease renewal interval (default: one third of the lease)
+  --out <dir>                Artifact root for dashboard-assigned crawls
+  --headed                   Show the browser window while crawling
   --test-steps <n>           Steps in the M3 TEST job (default 5)
   --test-step-delay-ms <ms>  Delay per TEST step (default 200)
 
@@ -196,6 +250,8 @@ Environment Variables:
   LUXRAY_API_URL       API base URL
   LUXRAY_EMAIL         Account email (non-interactive registration)
   LUXRAY_PASSWORD      Account password (discouraged; prefer --password-stdin)
+  LUXRAY_SITE_USERNAME Target-site username for --login-url crawls
+  LUXRAY_SITE_PASSWORD Target-site password (discouraged; prefer --password-stdin)
   LUXRAY_CREDENTIALS_PATH Custom credentials file location
 `);
 }
@@ -230,6 +286,136 @@ async function resolveLoginCredentials(
   }
 
   return { email, password };
+}
+
+/** Reads one line from the terminal; used for usernames and confirmations. */
+async function askLine(question: string): Promise<string> {
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    return (await rl.question(question)).trim();
+  } finally {
+    rl.close();
+  }
+}
+
+async function askYesNo(question: string): Promise<boolean> {
+  const answer = (await askLine(question)).toLowerCase();
+  return answer === 'y' || answer === 'yes';
+}
+
+/** `--flag value` omits the value, so `--flag` alone must not read as a path. */
+function flagValue(flags: Record<string, string>, name: string): string | undefined {
+  const value = flags[name];
+  if (value === undefined || value === '' || value === 'true') return undefined;
+  return value;
+}
+
+/**
+ * Collects the sign-in material for a terminal-initiated crawl.
+ *
+ * Nothing here reaches Postgres: the password lives in this process, is typed
+ * into the page, and is scrubbed from the artifacts. The only durable trace is
+ * the fact that the run was authenticated.
+ */
+async function resolveExploreAuth(
+  flags: Record<string, string>,
+  startUrl: URL,
+  options: { readonly headless: boolean },
+): Promise<ExploreAuthOptions | null> {
+  const saveStorageStatePath = flagValue(flags, 'save-auth-state');
+  const authStatePath = flagValue(flags, 'auth-state');
+
+  if (authStatePath) {
+    if (!existsSync(authStatePath)) {
+      throw new Error(`--auth-state file not found: ${authStatePath}`);
+    }
+    return {
+      storageStatePath: authStatePath,
+      ...(saveStorageStatePath ? { saveStorageStatePath } : {}),
+    };
+  }
+
+  const loginUrlFlag = flagValue(flags, 'login-url');
+  let username = flagValue(flags, 'username') ?? process.env.LUXRAY_SITE_USERNAME ?? '';
+  const passwordFromStdin = flags['password-stdin'] === 'true' || flags['password-stdin'] === '';
+  const noAuth = flags['no-auth'] === 'true';
+
+  const explicit = Boolean(loginUrlFlag || username || passwordFromStdin);
+  if (!explicit) {
+    if (noAuth || !process.stdin.isTTY) {
+      return saveStorageStatePath ? { saveStorageStatePath } : null;
+    }
+    const wantsSignIn = await askYesNo(
+      `Sign in to ${startUrl.hostname} before crawling? [y/N]: `,
+    );
+    if (!wantsSignIn) {
+      return saveStorageStatePath ? { saveStorageStatePath } : null;
+    }
+  }
+
+  let password = '';
+  if (passwordFromStdin) {
+    password = await readStdin();
+  } else if (process.env.LUXRAY_SITE_PASSWORD) {
+    password = process.env.LUXRAY_SITE_PASSWORD;
+  }
+
+  if (!username) {
+    if (!process.stdin.isTTY) {
+      throw new Error(
+        'A sign-in was requested without a username. Pass --username (or LUXRAY_SITE_USERNAME).',
+      );
+    }
+    username = await askLine('Username or email: ');
+  }
+
+  if (!password) {
+    if (!process.stdin.isTTY) {
+      throw new Error(
+        'A sign-in was requested without a password. Use --password-stdin or LUXRAY_SITE_PASSWORD.',
+      );
+    }
+    password = await readSecret('Site password: ');
+  }
+
+  if (!username || !password) {
+    throw new Error('A username and password are required to sign in.');
+  }
+
+  const loginUrl = loginUrlFlag ?? startUrl.toString();
+  let parsedLoginUrl: URL;
+  try {
+    parsedLoginUrl = new URL(loginUrl);
+  } catch {
+    throw new Error(`--login-url "${loginUrl}" is not an absolute URL.`);
+  }
+  if (parsedLoginUrl.protocol !== 'http:' && parsedLoginUrl.protocol !== 'https:') {
+    throw new Error(`--login-url must be http(s) (got ${parsedLoginUrl.protocol}).`);
+  }
+
+  if (saveStorageStatePath) {
+    await mkdir(dirname(saveStorageStatePath), { recursive: true });
+  }
+
+  return {
+    credentials: { username, password },
+    loginUrl: parsedLoginUrl.toString(),
+    submitTimeoutMs: parsePositiveIntFlag(flags['auth-timeout-ms'], 30_000, 600_000),
+    ...(saveStorageStatePath ? { saveStorageStatePath } : {}),
+    // A captcha or 2FA prompt cannot be solved by a form fill. When the window
+    // is visible the operator finishes it; otherwise the run fails with a clear
+    // message instead of crawling the login wall.
+    ...(options.headless
+      ? {}
+      : {
+          manualAssist: async (): Promise<void> => {
+            console.log(
+              '\nFinish the sign-in in the browser window (captcha, two-factor, device approval).',
+            );
+            await askLine('Press Enter once you are signed in: ');
+          },
+        }),
+  };
 }
 
 async function resolveWorkspaceId(
@@ -432,6 +618,8 @@ Or configure environment variables (LUXRAY_AGENT_ID, LUXRAY_AGENT_TOKEN, LUXRAY_
   }
 
   const wsUrl = flags.ws || creds.wsUrl;
+  const headless = flags.headed !== 'true';
+  const artifactRoot = flags.out ? flags.out : join(os.homedir(), '.luxray', 'runs');
 
   console.log(`
 Starting Luxray Agent:
@@ -439,7 +627,15 @@ Starting Luxray Agent:
   Name:       ${creds.name}
   Workspace:  ${creds.workspaceId}
   Gateway:    ${wsUrl}
+  Artifacts:  ${artifactRoot}
 `);
+
+  const worker = new ExplorationWorker({ headless });
+  const explorationLogger = {
+    info: (...args: unknown[]) => console.log(...args),
+    warn: (...args: unknown[]) => console.warn(...args),
+    debug: () => {},
+  };
 
   let client: AgentClient;
   const executor = new TaskExecutor({
@@ -447,13 +643,24 @@ Starting Luxray Agent:
     send: (message) => client.sendTaskMessage(message),
     maxConcurrentJobs: parsePositiveIntFlag(flags['max-jobs'], 1, 16),
     maxJobDurationMs: parsePositiveIntFlag(flags['max-job-ms'], 120_000, 86_400_000),
+    explorationMaxDurationMs: parsePositiveIntFlag(
+      flags['max-exploration-ms'],
+      DEFAULT_EXPLORE_JOB_MS,
+      86_400_000,
+    ),
     progressIntervalMs: parsePositiveIntFlag(flags['progress-interval-ms'], 1_000, 60_000),
     leaseRenewIntervalMs: flags['lease-renew-ms']
       ? parsePositiveIntFlag(flags['lease-renew-ms'], 30_000, 86_400_000)
       : undefined,
-    // The TEST job is the only executable job in M3. Its shape is
-    // configurable so operators can exercise cancellation and timeouts
-    // against a real agent without waiting on a browser.
+    // Dashboard-assigned EXPLORATION tasks run in the same isolated browser
+    // worker the terminal `explore` command uses.
+    explorationRunner: createExplorationRunner(worker, {
+      artifactRoot,
+      headless,
+      logger: explorationLogger,
+    }),
+    // The TEST job exists so dispatch, cancellation and timeouts can be
+    // exercised without a browser.
     testSteps: flags['test-steps']
       ? parsePositiveIntFlag(flags['test-steps'], 5, 10_000)
       : undefined,
@@ -488,12 +695,14 @@ Starting Luxray Agent:
     if (stopping) return;
     stopping = true;
     console.log('\nShutting down agent gracefully...');
-    // Abort in-flight jobs first so the server sees the lease abandoned
-    // rather than a completion that races the disconnect.
-    void executor.shutdown().finally(() => {
-      client.disconnect();
-      setTimeout(() => process.exit(0), 200);
-    });
+    void (async () => {
+      // Abort in-flight jobs first so the server sees the lease abandoned
+      // rather than a completion that races the disconnect.
+      await executor.shutdown().catch(() => {});
+      await client.disconnect();
+      await worker.dispose().catch(() => {});
+      process.exit(0);
+    })();
   };
 
   process.on('SIGINT', shutdown);
@@ -505,6 +714,308 @@ Starting Luxray Agent:
   } catch (err: any) {
     console.error(`Failed to connect to gateway: ${err.message}`);
     await executor.shutdown();
+    await worker.dispose().catch(() => {});
+    process.exitCode = 1;
+  }
+}
+
+async function handleExplore(
+  positionals: readonly string[],
+  flags: Record<string, string>,
+): Promise<void> {
+  const rawUrl = positionals[0];
+  if (!rawUrl) {
+    console.error('Usage: luxray-agent explore <url> [options]');
+    console.error('Example: luxray-agent explore https://example.com --max-pages 20');
+    process.exit(1);
+  }
+
+  let startUrl: URL;
+  try {
+    startUrl = new URL(rawUrl);
+  } catch {
+    console.error(`Error: "${rawUrl}" is not an absolute URL.`);
+    process.exit(1);
+  }
+  if (startUrl.protocol !== 'http:' && startUrl.protocol !== 'https:') {
+    console.error(`Error: only http(s) URLs can be explored (got ${startUrl.protocol}).`);
+    process.exit(1);
+  }
+
+  const creds = await CredentialVault.loadCredentials(flags.config);
+  if (!creds) {
+    console.error(`
+No valid agent credentials found.
+Register or import this agent first:
+  npx luxray-agent register
+  npx luxray-agent login
+`);
+    process.exit(1);
+  }
+
+  const hostname = startUrl.hostname.toLowerCase();
+  const allowedDomains = flags['allowed-domains']
+    ? flags['allowed-domains']
+        .split(',')
+        .map((domain) => domain.trim().toLowerCase())
+        .filter((domain) => domain.length > 0)
+    : [hostname];
+  if (allowedDomains.length === 0) {
+    console.error('Error: --allowed-domains did not contain a single hostname.');
+    process.exit(1);
+  }
+
+  const maxPages = parsePositiveIntFlag(flags['max-pages'], DEFAULT_EXPLORE_MAX_PAGES, 1_000);
+  const maxDepth = parsePositiveIntFlag(flags['max-depth'], DEFAULT_EXPLORE_MAX_DEPTH, 10);
+  const maxJobMs = parsePositiveIntFlag(flags['max-job-ms'], DEFAULT_EXPLORE_JOB_MS, 3_600_000);
+  const includeSubdomains = flags['include-subdomains'] === 'true';
+  const includeSecrets = flags['include-secrets'] === 'true';
+  const headless = flags.headed !== 'true';
+  const artifactRoot = flags.out
+    ? flags.out
+    : join(os.homedir(), '.luxray', 'runs');
+  const apiUrl = (flags.api || flags.url || creds.apiUrl).replace(/\/$/, '');
+  const wsUrl = flags.ws || creds.wsUrl;
+
+  // Ask before touching the network or the control plane: a crawl that needs a
+  // session should fail here, at the prompt, not 13 pages into a login wall.
+  const auth = await resolveExploreAuth(flags, startUrl, { headless });
+
+  // Warn before touching credentials: this changes what lands on disk.
+  if (includeSecrets) {
+    console.warn(
+      '[SECURITY WARNING] --include-secrets keeps Authorization/Cookie headers in the run artifacts.',
+    );
+  }
+  if (auth?.saveStorageStatePath) {
+    console.warn(
+      `[SECURITY WARNING] --save-auth-state writes live session cookies to ${auth.saveStorageStatePath}.`,
+    );
+  }
+
+  const signInLine = auth?.credentials
+    ? `${auth.loginUrl} (credentials used once, not stored)`
+    : auth?.storageStatePath
+      ? `saved session from ${auth.storageStatePath}`
+      : 'none (public crawl)';
+
+  console.log(`
+Luxray exploration
+  Start URL:    ${startUrl.toString()}
+  Scope:        ${allowedDomains.join(', ')}${includeSubdomains ? ' (including subdomains)' : ''}
+  Limits:       ${maxPages} pages, depth ${maxDepth}, ${Math.round(maxJobMs / 1000)}s
+  Artifacts:    ${artifactRoot}
+  Browser:      ${headless ? 'headless' : 'visible'}
+  Sign-in:      ${signInLine}
+  Agent:        ${creds.agentId}
+`);
+
+  const worker = new ExplorationWorker({ headless });
+  const logger = {
+    info: (...args: unknown[]) => console.log(...args),
+    warn: (...args: unknown[]) => console.warn(...args),
+    debug: () => {},
+  };
+
+  let targetTaskId: string | null = null;
+  let settleTargetTask: (taskId: string | null) => void = () => {};
+  // The offer can beat the HTTP response that carries the task id. The sign-in
+  // binding waits on this instead of reading a variable that may still be null.
+  const targetTask = new Promise<string | null>((resolve) => {
+    settleTargetTask = resolve;
+  });
+  let lastOutcome: ExplorationOutcome | null = null;
+  let jobSettled = false;
+  let resolveFinished: (info: JobFinishedInfo) => void = () => {};
+  const finished = new Promise<JobFinishedInfo>((resolve) => {
+    resolveFinished = resolve;
+  });
+
+  let client: AgentClient;
+  const executor = new TaskExecutor({
+    agentId: creds.agentId,
+    send: (message) => client.sendTaskMessage(message),
+    maxConcurrentJobs: 1,
+    maxJobDurationMs: maxJobMs,
+    explorationMaxDurationMs: maxJobMs,
+    explorationRunner: createExplorationRunner(worker, {
+      artifactRoot,
+      headless,
+      includeSecrets,
+      // Only the task this command created may use the operator's session; a
+      // stale queued task assigned to this agent must not inherit it.
+      auth: auth
+        ? {
+            ...auth,
+            appliesTo: async (taskId) => taskId === (await targetTask),
+          }
+        : undefined,
+      logger,
+      onFinished: (result) => {
+        lastOutcome = result.outcome;
+      },
+    }),
+    onJobFinished: (info) => {
+      // Unrelated tasks assigned to this agent may also come through; only the
+      // one this command created decides when the command ends.
+      if (targetTaskId !== null && info.taskId === targetTaskId) {
+        jobSettled = true;
+        resolveFinished(info);
+      }
+    },
+    logger: {
+      info: (...args: unknown[]) => console.log(...args),
+      warn: (...args: unknown[]) => console.warn(...args),
+      error: (...args: unknown[]) => console.error(...args),
+      debug: () => {},
+    },
+  });
+
+  client = new AgentClient({
+    wsUrl,
+    agentId: creds.agentId,
+    token: creds.token,
+    onRevoked: (msg) => {
+      console.error(`\nAgent credentials revoked: ${msg.reason}. Exiting.`);
+      executor.failActiveJobs('Agent credentials were revoked during the run.');
+      void executor.shutdown().finally(() => process.exit(1));
+    },
+    onDisconnect: (code) => {
+      if (code === 4401) {
+        console.error('\nAuthentication failed: credentials invalid or revoked. Exiting.');
+        void executor.shutdown().finally(() => process.exit(1));
+      }
+    },
+    onTaskOffer: (msg) => executor.handleOffer(msg),
+    onTaskCancel: (msg) => executor.handleCancel(msg),
+    onTaskPause: (msg) => executor.handlePause(msg),
+    onTaskRenewed: (msg) => executor.handleRenewed(msg),
+    onTaskNack: (msg) => executor.handleNack(msg),
+  });
+
+  let stopping = false;
+  const interrupt = (): void => {
+    if (stopping) return;
+    stopping = true;
+    console.error('\nStopped by the operator; reporting the failure to the control plane...');
+    void (async () => {
+      executor.failActiveJobs('Stopped by the operator (Ctrl+C).');
+      await executor.shutdown().catch(() => {});
+      // Flush the failure frame before the process disappears.
+      await client.disconnect();
+      await worker.dispose().catch(() => {});
+      process.exit(130);
+    })();
+  };
+  process.on('SIGINT', interrupt);
+  process.on('SIGTERM', interrupt);
+
+  let exitCode = 0;
+  try {
+    await client.connect();
+    console.log(`Connected as agent ${creds.agentId}. Creating the exploration task...`);
+
+    const { task } = await createAgentExplorationTask(httpFetch, apiUrl, creds.token, {
+      startUrl: startUrl.toString(),
+      jobType: 'EXPLORATION',
+      name: flags.name,
+      scope: {
+        allowedDomains,
+        includeSubdomains,
+        maxPages,
+        maxDepth,
+      },
+    });
+    targetTaskId = task.id;
+    settleTargetTask(task.id);
+    console.log(`Task ${task.id} created and assigned. Watching the crawl:\n`);
+
+    // Only the handoff is time-boxed. A crawl's duration is bounded by
+    // --max-job-ms, so a slow site is allowed to finish instead of being
+    // killed by a watchdog that was only meant to catch a missing offer.
+    const start = await executor.waitForJobStarted(task.id, OFFER_WAIT_MS);
+    if (start === 'timeout') {
+      console.error(
+        `The API did not hand task ${task.id} to this agent within ` +
+          `${Math.round(OFFER_WAIT_MS / 1000)}s. It keeps its lease, which will expire and ` +
+          'return the task to the queue; check that the gateway is reachable.',
+      );
+      exitCode = 1;
+    } else {
+      const result = await finished;
+
+      if (result.outcome === 'completed') {
+        printExplorationSummary(lastOutcome);
+        exitCode = 0;
+      } else if (result.outcome === 'stopped') {
+        console.error(`\nExploration stopped (${result.stopReason ?? 'unknown reason'}).`);
+        exitCode = 130;
+      } else {
+        console.error(`\nExploration failed: ${result.error ?? 'unknown error'}`);
+        exitCode = 1;
+      }
+    }
+  } catch (err) {
+    if (err instanceof LuxrayApiError) {
+      console.error(`Could not create the exploration task: ${err.message}`);
+    } else {
+      console.error(`Exploration aborted: ${(err as Error).message}`);
+    }
+    exitCode = 1;
+  } finally {
+    process.removeListener('SIGINT', interrupt);
+    process.removeListener('SIGTERM', interrupt);
+    // A job that started before the task was created must not wait forever.
+    settleTargetTask(targetTaskId);
+
+    // Walking away from a task the server still believes is running must be
+    // reported: otherwise the dashboard shows a phantom RUNNING job until the
+    // lease expires and the queue silently retries it.
+    if (targetTaskId !== null && !jobSettled && executor.getRunningJobCount() > 0) {
+      executor.failActiveJobs('The agent stopped before the crawl finished.');
+    }
+
+    await executor.shutdown().catch(() => {});
+    // Flushes the terminal frame; without this the DB can keep saying RUNNING
+    // while the command exits successfully.
+    await client.disconnect();
+    await worker.dispose().catch(() => {});
+  }
+
+  process.exit(exitCode);
+}
+
+function printExplorationSummary(outcome: ExplorationOutcome | null): void {
+  if (!outcome) {
+    console.log('\nExploration completed.');
+    return;
+  }
+
+  const summary = outcome.run.summary;
+  console.log(`
+Exploration completed.
+  Pages visited:      ${summary.pagesVisited}
+  Pages failed:       ${summary.pagesFailed}
+  Duplicate templates: ${summary.duplicatePages}
+  Requests captured:  ${outcome.transactionsCaptured}
+  Links discovered:   ${summary.linksDiscovered}
+  Frontier remaining: ${summary.frontierRemaining}
+  Duration:           ${(summary.durationMs / 1000).toFixed(1)}s
+  Artifacts:          ${outcome.paths.dir}
+`);
+  if (summary.truncatedByLimit) {
+    console.log(
+      `  Note: stopped by a limit with ${summary.frontierRemaining} URL(s) still queued. ` +
+        'Raise --max-pages/--max-depth or --max-job-ms to go further.',
+    );
+  }
+
+  const authentication = summary.authentication;
+  if (authentication) {
+    console.log(
+      `  Signed in:          ${authentication.strategy} at ${authentication.loginUrl} ` +
+        `(${authentication.cookies} cookie(s))`,
+    );
   }
 }
 
@@ -538,7 +1049,7 @@ async function handleLogout(flags: Record<string, string>): Promise<void> {
 }
 
 async function main(): Promise<void> {
-  const { command, flags } = parseArgs(process.argv.slice(2));
+  const { command, flags, positionals } = parseArgs(process.argv.slice(2));
 
   switch (command) {
     case 'register':
@@ -550,6 +1061,9 @@ async function main(): Promise<void> {
     case 'start':
       await handleStart(flags);
       break;
+    case 'explore':
+      await handleExplore(positionals, flags);
+      break;
     case 'status':
       await handleStatus(flags);
       break;
@@ -559,8 +1073,12 @@ async function main(): Promise<void> {
     case 'help':
     case '--help':
     case '-h':
+      printHelp();
+      break;
     default:
       printHelp();
+      // An unknown command is an operator mistake, so it is not a success.
+      process.exitCode = 1;
       break;
   }
 }

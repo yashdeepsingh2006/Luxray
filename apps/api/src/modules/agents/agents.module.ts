@@ -5,6 +5,7 @@ import { AgentCryptoService } from './services/agent-crypto.service';
 import { AgentsService } from './services/agents.service';
 import { AgentsWebSocketServer } from './gateway/agents-websocket.server';
 import { AgentsController } from './controllers/agents.controller';
+import { AgentTokenGuard } from './agent-token.guard';
 import { IdentityModule } from '../identity/identity.module';
 
 @Module({
@@ -14,11 +15,12 @@ import { IdentityModule } from '../identity/identity.module';
     AgentCryptoService,
     AgentsService,
     AgentsWebSocketServer,
+    AgentTokenGuard,
     {
       provide: AGENT_REPOSITORY,
       useClass: PostgresAgentRepository,
     },
   ],
-  exports: [AgentsService, AgentsWebSocketServer, AGENT_REPOSITORY],
+  exports: [AgentsService, AgentsWebSocketServer, AgentTokenGuard, AGENT_REPOSITORY],
 })
 export class AgentsModule {}

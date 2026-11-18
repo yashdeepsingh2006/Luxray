@@ -10,7 +10,8 @@ import type {
 export interface ExplorationTaskEntityProps {
   readonly id: string;
   readonly workspaceId: string;
-  readonly createdByUserId: string;
+  readonly createdByUserId: string | null;
+  readonly createdByAgentId?: string | null;
   readonly name: string;
   readonly startUrl: string;
   readonly jobType?: ExplorationJobType;
@@ -46,7 +47,8 @@ export interface ExplorationTaskEntityProps {
 export class ExplorationTaskEntity {
   public readonly id: string;
   public readonly workspaceId: string;
-  public readonly createdByUserId: string;
+  public readonly createdByUserId: string | null;
+  public readonly createdByAgentId: string | null;
   public readonly name: string;
   public readonly startUrl: string;
   public readonly jobType: ExplorationJobType;
@@ -75,6 +77,7 @@ export class ExplorationTaskEntity {
     this.id = props.id;
     this.workspaceId = props.workspaceId;
     this.createdByUserId = props.createdByUserId;
+    this.createdByAgentId = props.createdByAgentId ?? null;
     this.name = props.name;
     this.startUrl = props.startUrl;
     this.jobType = props.jobType ?? 'EXPLORATION';
@@ -109,6 +112,7 @@ export class ExplorationTaskEntity {
       id: this.id,
       workspaceId: this.workspaceId,
       createdByUserId: this.createdByUserId,
+      createdByAgentId: this.createdByAgentId,
       name: this.name,
       startUrl: this.startUrl,
       jobType: this.jobType,

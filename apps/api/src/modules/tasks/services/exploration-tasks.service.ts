@@ -39,6 +39,7 @@ const MAX_URL_LENGTH = 2048;
 const MAX_IDEMPOTENCY_KEY_LENGTH = 200;
 const MAX_SCOPE_BYTES = 16 * 1024;
 const MAX_CHECKPOINT_BYTES = 256 * 1024;
+const MAX_SUMMARY_BYTES = 16 * 1024;
 const MAX_PROGRESS_MESSAGE_LENGTH = 500;
 const MAX_ALLOWED_DOMAINS = 20;
 const MAX_LIST_LIMIT = 100;
@@ -62,6 +63,8 @@ export interface CreateTaskOptions {
   readonly scope?: ExplorationTaskScope;
   readonly maxAttempts?: number;
   readonly idempotencyKey?: string | null;
+  /** Set when an agent requested the task from its own CLI. */
+  readonly createdByAgentId?: string | null;
 }
 
 export type TaskAssignmentListener = (task: ExplorationTask) => void;
@@ -141,7 +144,7 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
 
   public async createTask(
     workspaceId: string,
-    userId: string,
+    userId: string | null,
     options: CreateTaskOptions,
   ): Promise<ExplorationTask> {
     const jobType = this.normalizeJobType(options.jobType);
@@ -165,6 +168,7 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
       id: `task_${crypto.randomUUID()}`,
       workspaceId,
       createdByUserId: userId,
+      createdByAgentId: options.createdByAgentId ?? null,
       name,
       startUrl,
       jobType,
@@ -186,6 +190,7 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
         fromStatus: null,
         toStatus: 'QUEUED',
         actorUserId: userId,
+        actorAgentId: options.createdByAgentId ?? null,
         metadata: { startUrl, maxAttempts },
         createdAt: now,
       },
@@ -258,8 +263,9 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
 
   public async cancelTask(
     workspaceId: string,
-    userId: string,
+    userId: string | null,
     taskId: string,
+    actorAgentId: string | null = null,
   ): Promise<ExplorationTask> {
     const task = await this.requireTask(workspaceId, taskId);
     if (task.explorationStatus === 'CANCELLED') return task.toDto();
@@ -284,6 +290,7 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
         fromStatus: task.explorationStatus,
         toStatus: 'CANCELLED',
         actorUserId: userId,
+        actorAgentId,
         metadata: fencedAgentId ? { fencedAgentId } : undefined,
         createdAt: now,
       },
@@ -457,6 +464,49 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
     taskId: string,
     agentId: string,
   ): Promise<ExplorationTask> {
+    return this.performAssignment(workspaceId, taskId, agentId, {
+      actorUserId: userId,
+      actorAgentId: null,
+    });
+  }
+
+  /**
+   * Terminal-first entry point: an agent asks the control plane to run a URL it
+   * was given locally. The task is created in the agent's own workspace and
+   * assigned to that same agent; no other agent can be named.
+   *
+   * Agent-originated tasks carry `createdByAgentId` and no user, so the audit
+   * trail stays honest about who asked for the crawl.
+   */
+  public async createAndAssignForAgent(
+    agent: { readonly id: string; readonly workspaceId: string },
+    options: CreateTaskOptions,
+  ): Promise<ExplorationTask> {
+    const task = await this.createTask(agent.workspaceId, null, {
+      ...options,
+      createdByAgentId: agent.id,
+    });
+
+    try {
+      return await this.performAssignment(agent.workspaceId, task.id, agent.id, {
+        actorUserId: null,
+        actorAgentId: agent.id,
+      });
+    } catch (error) {
+      // The task exists and is queued, but the CLI asked for immediately
+      // runnable work. Cancel it so a broken request does not leave an
+      // unassigned task behind that nobody will ever pick up.
+      await this.cancelTask(agent.workspaceId, null, task.id, agent.id).catch(() => {});
+      throw error;
+    }
+  }
+
+  private async performAssignment(
+    workspaceId: string,
+    taskId: string,
+    agentId: string,
+    actor: { readonly actorUserId: string | null; readonly actorAgentId: string | null },
+  ): Promise<ExplorationTask> {
     const agentKey = typeof agentId === 'string' ? agentId.trim() : '';
     if (!agentKey) {
       throw new BadRequestException('agentId is required.');
@@ -504,7 +554,8 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
         type: 'ASSIGNED',
         fromStatus: 'QUEUED',
         toStatus: 'INITIALIZING',
-        actorUserId: userId,
+        actorUserId: actor.actorUserId,
+        actorAgentId: actor.actorAgentId,
         metadata: {
           agentId: agent.id,
           leaseExpiresAt,
@@ -576,6 +627,8 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
       readonly status: ReportableExplorationTaskStatus;
       readonly error?: string;
       readonly leaseId?: string | null;
+      /** Execution summary the agent reported, kept in the event history. */
+      readonly summary?: Record<string, unknown>;
     },
   ): Promise<ExplorationTask> {
     if (!(REPORTABLE_EXPLORATION_STATUSES as readonly string[]).includes(report.status)) {
@@ -599,6 +652,11 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
     if (report.status === 'FAILED' && error === null) {
       throw new BadRequestException('error is required when reporting FAILED.');
     }
+
+    const summary = this.normalizeSummary(report.summary);
+    const metadata: Record<string, unknown> = {};
+    if (error) metadata['error'] = error;
+    if (summary) metadata['summary'] = summary;
 
     const now = Date.now();
     const terminal = report.status === 'COMPLETED' || report.status === 'FAILED';
@@ -627,7 +685,7 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
         // through HTTP is identified by their user id and must not be recorded
         // as the agent that was assigned the task.
         actorAgentId: userId === null ? task.assignedAgentId : null,
-        metadata: error ? { error } : undefined,
+        metadata: Object.keys(metadata).length > 0 ? metadata : undefined,
         createdAt: now,
       },
     });
@@ -897,6 +955,7 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
     leaseId: string | null,
     status: ReportableExplorationTaskStatus,
     error?: string,
+    summary?: Record<string, unknown>,
   ): Promise<ExplorationTask> {
     const task = await this.requireTask(workspaceId, taskId);
     this.assertAgentOwnership(task, agentId);
@@ -909,6 +968,7 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
       status,
       error,
       leaseId,
+      summary,
     });
   }
 
@@ -1111,6 +1171,20 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
       throw new BadRequestException('error must be at most 2000 characters.');
     }
     return trimmed;
+  }
+
+  private normalizeSummary(raw: unknown): Record<string, unknown> | null {
+    if (raw === undefined || raw === null) return null;
+    if (typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new BadRequestException('summary must be a JSON object.');
+    }
+    const bytes = Buffer.byteLength(JSON.stringify(raw), 'utf8');
+    if (bytes > MAX_SUMMARY_BYTES) {
+      throw new BadRequestException(
+        `summary must be at most ${MAX_SUMMARY_BYTES} bytes when serialized.`,
+      );
+    }
+    return raw as Record<string, unknown>;
   }
 
   private normalizeJobType(raw: unknown): ExplorationJobType {

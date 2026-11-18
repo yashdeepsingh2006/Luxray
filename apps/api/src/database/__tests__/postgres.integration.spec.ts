@@ -385,7 +385,6 @@ describeWithDatabase('PostgreSQL adapters (integration)', () => {
     it('persists a task with its CREATED event for another replica', async () => {
       const { task, replayed } = await createTask();
       expect(replayed).toBe(false);
-
       const otherDb = new DatabaseService(testConfig({ databaseUrl }));
       try {
         const other = new PostgresTaskRepository(otherDb);
@@ -403,6 +402,29 @@ describeWithDatabase('PostgreSQL adapters (integration)', () => {
       } finally {
         await otherDb.onModuleDestroy();
       }
+    });
+
+    it('persists an agent-originated task with no user creator', async () => {
+      const agent = makeAgent();
+      await agents.create(agent);
+
+      const { task } = await createTask({
+        createdByUserId: null,
+        createdByAgentId: agent.id,
+      });
+
+      const loaded = await tasks.findById('ws_1', task.id);
+      expect(loaded?.createdByUserId).toBeNull();
+      expect(loaded?.createdByAgentId).toBe(agent.id);
+
+      const events = await tasks.listEvents('ws_1', task.id, 10);
+      expect(events[0]?.actorUserId).toBeNull();
+    });
+
+    it('rejects a task that records neither an operator nor an agent origin', async () => {
+      await expect(
+        createTask({ createdByUserId: null, createdByAgentId: null }),
+      ).rejects.toThrow(/origin_chk/);
     });
 
     it('replays an idempotency key without a second row or event', async () => {

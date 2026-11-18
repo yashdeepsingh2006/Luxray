@@ -8,6 +8,9 @@
   "references": [
     {
       "path": "../shared"
+    },
+    {
+      "path": "../../apps/exploration-worker/tsconfig.build.json"
     }
   ],
   "include": ["src/**/*", "test/**/*"]

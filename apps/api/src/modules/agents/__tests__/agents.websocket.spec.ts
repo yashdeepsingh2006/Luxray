@@ -34,6 +34,16 @@ describe('AgentsWebSocketServer', () => {
     return `ws://127.0.0.1:${testPort}${PATH}`;
   }
 
+  /** Polls until `predicate` holds; used for frames the server handles asynchronously. */
+  async function waitFor(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (predicate()) return;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    throw new Error('Condition was not met before the timeout.');
+  }
+
   function hello(agentId: string, token: string): string {
     return JSON.stringify({
       type: 'agent.hello',
@@ -187,6 +197,38 @@ describe('AgentsWebSocketServer', () => {
     expect(ack.type).toBe('agent.heartbeat.ack');
     expect(ack.agentId).toBe(reg.agent.id);
     client.close();
+  });
+
+  it('applies a terminal report that is still queued when the agent disconnects', async () => {
+    // Regression: inbound frames are serialized per socket, so a completion
+    // sent immediately before the agent closes can still be queued behind the
+    // last progress write. The gateway used to check the live connection
+    // registry at handler time, reject that completion as UNAUTHENTICATED and
+    // leave the task RUNNING with no trace beyond a nack nobody received.
+    const reg = await register('Flush Device');
+    const { client } = await connect(reg.agent.id, reg.token);
+
+    const handled: string[] = [];
+    wsServer.setTaskHandler({
+      onAgentConnected: () => {},
+      handleTaskMessage: async (_agent, message) => {
+        handled.push(message.type);
+        // Stalls the chain exactly like a durable write does.
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      },
+    });
+
+    try {
+      const base = { version: '1.0', agentId: reg.agent.id, taskId: 'task_1', timestamp: Date.now() };
+      client.send(JSON.stringify({ ...base, type: 'task.progress', leaseId: 'lease_1', percent: 50, message: 'half' }));
+      client.send(JSON.stringify({ ...base, type: 'task.complete', leaseId: 'lease_1', summary: { pagesVisited: 1 } }));
+      client.close(1000, 'Agent Stopped Manually');
+
+      await waitFor(() => handled.includes('task.complete'));
+      expect(handled).toEqual(['task.progress', 'task.complete']);
+    } finally {
+      wsServer.setTaskHandler(null);
+    }
   });
 
   it('replaces a duplicate connection and closes the older socket with 4009', async () => {
