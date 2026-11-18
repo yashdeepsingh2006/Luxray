@@ -34,16 +34,6 @@ describe('AgentsWebSocketServer', () => {
     return `ws://127.0.0.1:${testPort}${PATH}`;
   }
 
-  /** Polls until `predicate` holds; used for frames the server handles asynchronously. */
-  async function waitFor(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      if (predicate()) return;
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-    throw new Error('Condition was not met before the timeout.');
-  }
-
   function hello(agentId: string, token: string): string {
     return JSON.stringify({
       type: 'agent.hello',
@@ -199,35 +189,39 @@ describe('AgentsWebSocketServer', () => {
     client.close();
   });
 
-  it('applies a terminal report that is still queued when the agent disconnects', async () => {
-    // Regression: inbound frames are serialized per socket, so a completion
-    // sent immediately before the agent closes can still be queued behind the
-    // last progress write. The gateway used to check the live connection
-    // registry at handler time, reject that completion as UNAUTHENTICATED and
-    // leave the task RUNNING with no trace beyond a nack nobody received.
-    const reg = await register('Flush Device');
+  it('nacks a task report sent over the socket instead of applying it', async () => {
+    // Task reports moved to Kafka. A frame arriving here must not be applied
+    // and must not be dropped silently: the sender gets a nack naming the
+    // transport, so a half-migrated agent cannot believe it reported success.
+    const reg = await register('Wrong Transport Device');
     const { client } = await connect(reg.agent.id, reg.token);
 
-    const handled: string[] = [];
-    wsServer.setTaskHandler({
-      onAgentConnected: () => {},
-      handleTaskMessage: async (_agent, message) => {
-        handled.push(message.type);
-        // Stalls the chain exactly like a durable write does.
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      },
-    });
-
     try {
-      const base = { version: '1.0', agentId: reg.agent.id, taskId: 'task_1', timestamp: Date.now() };
-      client.send(JSON.stringify({ ...base, type: 'task.progress', leaseId: 'lease_1', percent: 50, message: 'half' }));
-      client.send(JSON.stringify({ ...base, type: 'task.complete', leaseId: 'lease_1', summary: { pagesVisited: 1 } }));
-      client.close(1000, 'Agent Stopped Manually');
+      const nack = new Promise<{ code: string; retryable: boolean; taskId: string }>((resolve) => {
+        client.on('message', (data) => {
+          const msg = JSON.parse(data.toString());
+          if (msg.type === 'task.nack') resolve(msg);
+        });
+      });
 
-      await waitFor(() => handled.includes('task.complete'));
-      expect(handled).toEqual(['task.progress', 'task.complete']);
+      client.send(
+        JSON.stringify({
+          type: 'task.complete',
+          version: '1.0',
+          agentId: reg.agent.id,
+          taskId: 'task_1',
+          leaseId: 'lease_1',
+          summary: { pagesVisited: 1 },
+          timestamp: Date.now(),
+        }),
+      );
+
+      const result = await nack;
+      expect(result.code).toBe('WRONG_TRANSPORT');
+      expect(result.retryable).toBe(false);
+      expect(result.taskId).toBe('task_1');
     } finally {
-      wsServer.setTaskHandler(null);
+      client.close();
     }
   });
 

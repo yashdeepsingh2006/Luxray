@@ -12,6 +12,21 @@ export function testJwtConfig(overrides: Partial<JwtConfig> = {}): JwtConfig {
   };
 }
 
+/**
+ * Stream settings for tests. Nothing connects to a broker unless a test
+ * deliberately starts an integration run, so the address is irrelevant here.
+ */
+export function testStreamConfig(): AppConfig['stream'] {
+  return {
+    brokers: ['127.0.0.1:9092'],
+    clientId: 'luxray-api-test',
+    ssl: false,
+    sasl: null,
+    connectionTimeoutMs: 1_000,
+    retryCount: 1,
+  };
+}
+
 export function testConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   return {
     httpPort: 4000,
@@ -26,6 +41,7 @@ export function testConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     allowRegistration: true,
     registrationLimitPerHour: 10,
     taskLeaseTtlSeconds: 300,
+    stream: testStreamConfig(),
     isProduction: false,
     ...overrides,
   };

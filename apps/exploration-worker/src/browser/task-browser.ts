@@ -1,5 +1,11 @@
 import { chromium, type Browser, type BrowserContext } from 'playwright';
 
+/** Cookies applied to a task context before the first navigation. */
+export interface AuthCookie {
+  readonly name: string;
+  readonly value: string;
+}
+
 export interface TaskBrowserOptions {
   readonly headless?: boolean;
   /** Viewport for every task context. */
@@ -53,17 +59,45 @@ export class TaskBrowser {
    * so a crawl can reuse a sign-in instead of performing one. It is a path, not
    * an inline object, because the file is credential material and the operator
    * decides where it lives.
+   *
+   * `headers` and `cookies` are operator-supplied auth keys: a bearer token, an
+   * API key, a session cookie. They apply to every request the context makes,
+   * including the first one, which is what lets an authenticated crawl start on
+   * a protected page instead of bouncing to the sign-in form.
    */
   public async openTaskContext(options?: {
     readonly storageState?: string;
+    readonly headers?: Readonly<Record<string, string>>;
+    readonly cookies?: readonly AuthCookie[];
+    /** Origin the cookies belong to; required when `cookies` are given. */
+    readonly cookieUrl?: string;
   }): Promise<BrowserContext> {
     const browser = await this.ensureStarted();
-    return browser.newContext({
+    const context = await browser.newContext({
       viewport: this.viewport,
       ignoreHTTPSErrors: true,
       serviceWorkers: 'block',
       ...(options?.storageState ? { storageState: options.storageState } : {}),
+      ...(options?.headers && Object.keys(options.headers).length > 0
+        ? { extraHTTPHeaders: { ...options.headers } }
+        : {}),
     });
+
+    if (options?.cookies && options.cookies.length > 0) {
+      if (!options.cookieUrl) {
+        await context.close().catch(() => {});
+        throw new Error('cookieUrl is required when auth cookies are supplied.');
+      }
+      await context.addCookies(
+        options.cookies.map((cookie) => ({
+          name: cookie.name,
+          value: cookie.value,
+          url: options.cookieUrl,
+        })),
+      );
+    }
+
+    return context;
   }
 
   public isConnected(): boolean {

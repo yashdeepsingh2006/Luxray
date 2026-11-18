@@ -1,6 +1,6 @@
 import { join } from 'node:path';
-import type { ExplorationTask } from '@luxray/shared';
-import type { ExplorationWorker, ExplorationOutcome } from '@luxray/exploration-worker';
+import type { CrawlPageResult, ExplorationTask } from '@luxray/shared';
+import type { ExplorationWorker, ExplorationOutcome, PageObservation } from '@luxray/exploration-worker';
 import { DEFAULT_EXPLORATION_LIMITS } from '@luxray/exploration-worker';
 import type { ExplorationJobRunner } from './task-executor.js';
 
@@ -12,11 +12,15 @@ import type { ExplorationJobRunner } from './task-executor.js';
  * unrelated queued tasks, and those must never inherit the operator's password.
  */
 export interface ExploreAuthOptions {
-  /** Present when the operator supplies a password for this run. */
+  /** Form sign-in: proposed in a dedicated page before the crawl starts. */
   readonly credentials?: {
     readonly username: string;
     readonly password: string;
   };
+  /** Arbitrary request headers; the general case for bearer tokens/API keys. */
+  readonly headers?: Readonly<Record<string, string>>;
+  /** Cookies installed on the task context before the first navigation. */
+  readonly cookies?: readonly { readonly name: string; readonly value: string }[];
   /** Page that renders the sign-in form; defaults to the task's start URL. */
   readonly loginUrl?: string;
   readonly submitTimeoutMs?: number;
@@ -43,6 +47,13 @@ export interface ExplorationRunnerOptions {
   readonly includeSecrets?: boolean;
   /** Sign-in material for tasks that may use it. */
   readonly auth?: ExploreAuthOptions;
+  /**
+   * Receives each page as the crawl observes it, not at the end.
+   *
+   * The executor publishes this to the results stream so a long crawl is
+   * inspectable while it runs; the run summary is still the terminal report.
+   */
+  readonly onPage?: (page: CrawlPageResult) => void;
   readonly onFinished?: (result: {
     readonly taskId: string;
     readonly startUrl: string;
@@ -91,10 +102,12 @@ export function createExplorationRunner(
       includeSecrets: options.includeSecrets,
       ...(auth?.storageStatePath ? { storageStatePath: auth.storageStatePath } : {}),
       ...(auth?.saveStorageStatePath ? { saveStorageStatePath: auth.saveStorageStatePath } : {}),
-      ...(auth?.credentials
+      ...(auth && (auth.credentials || auth.headers || auth.cookies)
         ? {
             auth: {
-              credentials: auth.credentials,
+              ...(auth.credentials ? { credentials: auth.credentials } : {}),
+              ...(auth.headers ? { headers: auth.headers } : {}),
+              ...(auth.cookies ? { cookies: auth.cookies } : {}),
               loginUrl: auth.loginUrl,
               submitTimeoutMs: auth.submitTimeoutMs,
               manualAssist: auth.manualAssist,
@@ -104,6 +117,10 @@ export function createExplorationRunner(
       signal: execution.signal,
       onProgress: execution.reportProgress,
       onCheckpoint: execution.checkpoint,
+      onPage: options.onPage
+        ? (observed: PageObservation, sequence: number) =>
+            options.onPage?.(toPageResult(task, observed, sequence))
+        : undefined,
       logger: options.logger,
     });
 
@@ -114,5 +131,35 @@ export function createExplorationRunner(
       artifactDir: outcome.paths.dir,
       transactionsCaptured: outcome.transactionsCaptured,
     };
+  };
+}
+
+/**
+ * Narrows a worker observation to the stream record.
+ *
+ * The worker knows more than the control plane needs (`requestedUrl`,
+ * `linksQueued`); the stream carries only what the dashboard displays, and the
+ * task id comes from the execution rather than the page.
+ */
+function toPageResult(
+  task: ExplorationTask,
+  page: PageObservation,
+  sequence: number,
+): CrawlPageResult {
+  return {
+    taskId: task.id,
+    sequence,
+    url: page.url,
+    depth: page.depth,
+    httpStatus: page.httpStatus,
+    title: page.title,
+    fingerprint: page.fingerprint,
+    duplicateOf: page.duplicateOf,
+    linksFound: page.linksFound,
+    transactions: page.transactions,
+    durationMs: page.durationMs,
+    observedAt: page.observedAt,
+    error: page.error,
+    authRequired: page.authRequired,
   };
 }

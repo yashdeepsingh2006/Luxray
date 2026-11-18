@@ -10,6 +10,11 @@
  * 3000, so an API that also claimed it could never run alongside the web app.
  */
 
+// Type-only: the API must not pull an ESM package into the Jest runtime. The
+// values come from the same env keys the shared parser reads, and both are
+// covered by their own tests.
+import type { StreamConfig } from '@luxray/streaming';
+
 export interface JwtConfig {
   readonly secret: string;
   readonly ttlSeconds: number;
@@ -33,6 +38,12 @@ export interface AppConfig {
   readonly registrationLimitPerHour: number;
   /** How long an execution agent may hold a task lease without renewing it. */
   readonly taskLeaseTtlSeconds: number;
+  /**
+   * Kafka transport. Required, not optional: task commands, agent reports and
+   * crawl results travel over it, so a control plane without a broker can
+   * accept work that no agent will ever see.
+   */
+  readonly stream: StreamConfig;
   readonly isProduction: boolean;
 }
 
@@ -173,6 +184,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     errors,
   );
 
+  const stream = loadStreamConfig(env, errors);
+
   if (errors.length > 0) {
     throw new ConfigurationError(`Invalid configuration:\n  - ${errors.join('\n  - ')}`);
   }
@@ -195,6 +208,53 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     allowRegistration,
     registrationLimitPerHour,
     taskLeaseTtlSeconds,
+    stream,
     isProduction,
+  });
+}
+
+/**
+ * Stream settings.
+ *
+ * Same env keys and the same rules as `streamConfigFromEnv` in
+ * `@luxray/streaming` (used by the agent), kept local because the API compiles
+ * under a CommonJS test runtime that cannot load that ESM package. Both sides
+ * have tests for the same table of cases.
+ */
+function loadStreamConfig(env: NodeJS.ProcessEnv, errors: string[]): StreamConfig {
+  const brokers = (env.KAFKA_BROKERS ?? '127.0.0.1:9092')
+    .split(',')
+    .map((broker) => broker.trim())
+    .filter((broker) => broker.length > 0);
+
+  if (brokers.length === 0) {
+    errors.push('KAFKA_BROKERS is set but lists no broker address.');
+  }
+
+  const ssl = parseBoolean(env.KAFKA_SSL, false, 'KAFKA_SSL', errors);
+
+  let sasl: StreamConfig['sasl'] = null;
+  const saslUser = env.KAFKA_SASL_USERNAME;
+  const saslPassword = env.KAFKA_SASL_PASSWORD;
+  if (saslUser && saslPassword) {
+    const mechanism = (env.KAFKA_SASL_MECHANISM ?? 'plain').toLowerCase();
+    if (mechanism !== 'plain' && mechanism !== 'scram-sha-256' && mechanism !== 'scram-sha-512') {
+      errors.push(
+        `KAFKA_SASL_MECHANISM must be plain, scram-sha-256 or scram-sha-512 (received "${mechanism}").`,
+      );
+    } else {
+      sasl = { mechanism, username: saslUser, password: saslPassword };
+    }
+  }
+
+  return Object.freeze({
+    brokers: Object.freeze(
+      brokers.length > 0 ? brokers : ['127.0.0.1:9092'],
+    ) as readonly string[],
+    clientId: env.KAFKA_CLIENT_ID?.trim() || 'luxray-api',
+    ssl,
+    sasl: sasl === null ? null : Object.freeze(sasl),
+    connectionTimeoutMs: 5_000,
+    retryCount: 2,
   });
 }

@@ -10,6 +10,13 @@ export interface PageSnapshot {
   readonly title: string | null;
   readonly links: readonly string[];
   readonly structure: readonly StructuralNode[];
+  /**
+   * True when a password input is rendered.
+   *
+   * This is the cheapest deterministic sign-in-wall signal: a page that asks
+   * for a password and was reached without credentials is a gate, not content.
+   */
+  readonly hasPasswordField: boolean;
 }
 
 /**
@@ -71,10 +78,18 @@ export async function readPageSnapshot(page: Page): Promise<PageSnapshot> {
         if (href) links.push(href);
       }
 
+      const passwordInput = document.querySelector('input[type="password"]');
+      const hasPasswordField =
+        passwordInput !== null &&
+        Array.from(passwordInput.getClientRects()).some(
+          (rect) => rect.width > 0 && rect.height > 0,
+        );
+
       return {
         title: document.title.length > 0 ? document.title : null,
         links,
         structure,
+        hasPasswordField,
       };
     },
     { maxNodes: MAX_NODES, maxLinks: MAX_LINKS },

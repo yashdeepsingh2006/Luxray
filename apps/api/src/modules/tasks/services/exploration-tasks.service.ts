@@ -10,10 +10,12 @@ import {
 } from '@nestjs/common';
 import * as crypto from 'node:crypto';
 import type {
+  CrawlPageResult,
   ExplorationJobType,
   ExplorationTask,
   ExplorationTaskCheckpoint,
   ExplorationTaskEvent,
+  ExplorationTaskPage,
   ExplorationTaskProgress,
   ExplorationTaskScope,
   ExplorationTaskStatus,
@@ -49,6 +51,8 @@ const MAX_ATTEMPTS_LIMIT = 10;
 const MAX_SWEEP_BATCH = 50;
 const EVENT_PAGE_SIZE = 100;
 const DETAIL_EVENT_LIMIT = 50;
+/** Hard cap on page rows returned for one task; a crawl limit, not a UI page. */
+const MAX_TASK_PAGES = 5_000;
 const DEFAULT_TEST_START_URL = 'https://test-job.luxray.invalid/';
 
 const SCOPE_KEYS = ['allowedDomains', 'maxDepth', 'maxPages', 'includeSubdomains'] as const;
@@ -77,6 +81,7 @@ export type TaskAssignmentListener = (task: ExplorationTask) => void;
 export interface TaskControlEvent {
   readonly type: 'CANCELLED' | 'PAUSED';
   readonly agentId: string;
+  readonly workspaceId: string;
   readonly taskId: string;
   readonly leaseId: string | null;
   readonly reason: string;
@@ -84,12 +89,29 @@ export interface TaskControlEvent {
 
 export type TaskControlListener = (event: TaskControlEvent) => void;
 
+/**
+ * One durable lifecycle change, as it happened.
+ *
+ * The service emits this after the repository accepted the change, so it is a
+ * fact, not an intention: a rejected transition emits nothing. It mirrors the
+ * row in `exploration_task_events`; that table remains the history of record and
+ * this exists so the same fact can leave the process without a database query.
+ */
+export interface TaskLifecycleEvent {
+  readonly task: ExplorationTask;
+  readonly type: string;
+  readonly detail: Record<string, unknown> | null;
+}
+
+export type TaskLifecycleListener = (event: TaskLifecycleEvent) => void;
+
 @Injectable()
 export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(ExplorationTasksService.name);
   private sweepTimer: NodeJS.Timeout | null = null;
   private readonly assignmentListeners = new Set<TaskAssignmentListener>();
   private readonly controlListeners = new Set<TaskControlListener>();
+  private readonly lifecycleListeners = new Set<TaskLifecycleListener>();
 
   constructor(
     @Inject(TASK_REPOSITORY) private readonly repository: ExplorationTaskRepository,
@@ -110,6 +132,14 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
     this.controlListeners.add(listener);
     return () => {
       this.controlListeners.delete(listener);
+    };
+  }
+
+  /** Fires after every accepted lifecycle change. Never fires twice for one row. */
+  public onLifecycle(listener: TaskLifecycleListener): () => void {
+    this.lifecycleListeners.add(listener);
+    return () => {
+      this.lifecycleListeners.delete(listener);
     };
   }
 
@@ -199,9 +229,12 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
     if (replayed) {
       // Another request won the insert between the lookup and the write.
       this.assertSameRequest(stored, fingerprint);
+      return stored.toDto();
     }
 
-    return stored.toDto();
+    const dto = stored.toDto();
+    this.emitLifecycle(dto, 'CREATED', { startUrl, maxAttempts });
+    return dto;
   }
 
   public async listTasks(
@@ -257,6 +290,30 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
     return this.repository.listCheckpoints(workspaceId, taskId, EVENT_PAGE_SIZE);
   }
 
+  public async listTaskPages(
+    workspaceId: string,
+    taskId: string,
+  ): Promise<readonly ExplorationTaskPage[]> {
+    await this.requireTask(workspaceId, taskId);
+    return this.repository.listPages(workspaceId, taskId, MAX_TASK_PAGES);
+  }
+
+  /**
+   * Persists pages that streamed in while the agent crawled.
+   *
+   * Deliberately silent in the lifecycle feed: the page results have their own
+   * stream, and mirroring them again as task events would double every page in
+   * the event log. Returns the number of genuinely new rows, so a redelivery is
+   * visible as zero rather than as an error.
+   */
+  public async recordCrawlPages(
+    workspaceId: string,
+    taskId: string,
+    pages: readonly CrawlPageResult[],
+  ): Promise<number> {
+    return this.repository.appendPages(workspaceId, taskId, pages);
+  }
+
   /* ---------------------------------------------------------------------- */
   /* Lifecycle actions                                                        */
   /* ---------------------------------------------------------------------- */
@@ -297,16 +354,19 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
     });
 
     if (updated) {
+      const dto = updated.toDto();
+      this.emitLifecycle(dto, 'CANCELLED', { fencedAgentId });
       if (fencedAgentId) {
         this.emitControl({
           type: 'CANCELLED',
           agentId: fencedAgentId,
+          workspaceId,
           taskId,
           leaseId: fencedLeaseId,
           reason: 'Task was cancelled by a workspace operator.',
         });
       }
-      return updated.toDto();
+      return dto;
     }
 
     const current = await this.requireTask(workspaceId, taskId);
@@ -351,16 +411,19 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
     });
 
     if (updated) {
+      const dto = updated.toDto();
+      this.emitLifecycle(dto, 'PAUSED', { fencedAgentId });
       if (fencedAgentId) {
         this.emitControl({
           type: 'PAUSED',
           agentId: fencedAgentId,
+          workspaceId,
           taskId,
           leaseId: fencedLeaseId,
           reason: 'Task was paused by a workspace operator.',
         });
       }
-      return updated.toDto();
+      return dto;
     }
     return this.resolveConcurrentTransition(workspaceId, taskId, 'pause', 'PAUSED');
   }
@@ -401,7 +464,11 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
       },
     });
 
-    if (updated) return updated.toDto();
+    if (updated) {
+      const dto = updated.toDto();
+      this.emitLifecycle(dto, 'RESUMED');
+      return dto;
+    }
     return this.resolveConcurrentTransition(workspaceId, taskId, 'resume', 'QUEUED');
   }
 
@@ -446,7 +513,14 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
       },
     });
 
-    if (updated) return updated.toDto();
+    if (updated) {
+      const dto = updated.toDto();
+      this.emitLifecycle(dto, 'RETRY_SCHEDULED', {
+        attempts: task.attempts,
+        maxAttempts: task.maxAttempts,
+      });
+      return dto;
+    }
     return this.resolveConcurrentTransition(workspaceId, taskId, 'retry', 'QUEUED');
   }
 
@@ -571,6 +645,11 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
 
     const dto = updated.toDto();
     this.emitAssignment(dto);
+    this.emitLifecycle(dto, 'ASSIGNED', {
+      agentId: agent.id,
+      leaseExpiresAt,
+      attempt: task.attempts + 1,
+    });
     return dto;
   }
 
@@ -611,7 +690,9 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
       throw new ConflictException('Lease can no longer be renewed for this task state.');
     }
 
-    return updated.toDto();
+    const dto = updated.toDto();
+    this.emitLifecycle(dto, 'LEASE_RENEWED', { expiresAt: leaseExpiresAt });
+    return dto;
   }
 
   /**
@@ -690,7 +771,15 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
       },
     });
 
-    if (updated) return updated.toDto();
+    if (updated) {
+      const dto = updated.toDto();
+      this.emitLifecycle(dto, 'STATUS_CHANGED', {
+        from: task.explorationStatus,
+        error,
+        summary,
+      });
+      return dto;
+    }
 
     const current = await this.requireTask(workspaceId, taskId);
     if (current.explorationStatus === report.status) return current.toDto();
@@ -748,7 +837,13 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
       actorAgentId: checkpoint.actorAgentId ?? null,
     });
 
-    if (result) return result.checkpoint;
+    if (result) {
+      this.emitLifecycle(task.toDto(), 'CHECKPOINT_RECORDED', {
+        label,
+        sequence: result.checkpoint.sequence,
+      });
+      return result.checkpoint;
+    }
 
     // The pre-check above can only be stale if another request changed the
     // task between the read and the write. Re-read for an accurate answer.
@@ -809,7 +904,14 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
       },
     });
 
-    if (updated) return updated.toDto();
+    if (updated) {
+      const dto = updated.toDto();
+      this.emitLifecycle(dto, 'PROCESSING_STATUS_CHANGED', {
+        from: task.processingStatus,
+        to: status,
+      });
+      return dto;
+    }
 
     const current = await this.requireTask(workspaceId, taskId);
     throw new ConflictException(
@@ -872,7 +974,11 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
       createdAt: now,
     });
 
-    if (updated) return updated.toDto();
+    if (updated) {
+      const dto = updated.toDto();
+      this.emitLifecycle(dto, 'ACKNOWLEDGED', { attempt: task.attempts });
+      return dto;
+    }
 
     const current = await this.requireTask(workspaceId, taskId);
     if (current.leaseId === token && current.acknowledgedAt !== null) {
@@ -930,7 +1036,9 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
     if (!updated) {
       throw new ConflictException('Progress rejected: the task is no longer executing.');
     }
-    return updated.toDto();
+    const dto = updated.toDto();
+    this.emitLifecycle(dto, 'PROGRESS_REPORTED', { percent, message });
+    return dto;
   }
 
   public async renewAgentLease(
@@ -1054,6 +1162,27 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  /**
+   * Announces an accepted change. A listener failure is logged, never rethrown:
+   * the durable write already happened, and a broken mirror must not turn a
+   * successful transition into an error the caller retries.
+   */
+  private emitLifecycle(
+    task: ExplorationTask,
+    type: string,
+    detail?: Record<string, unknown>,
+  ): void {
+    if (this.lifecycleListeners.size === 0) return;
+    const event: TaskLifecycleEvent = { task, type, detail: detail ?? null };
+    for (const listener of this.lifecycleListeners) {
+      try {
+        listener(event);
+      } catch (err) {
+        this.logger.error(`Lifecycle listener failed: ${(err as Error).message}`);
+      }
+    }
+  }
+
   /* ---------------------------------------------------------------------- */
   /* Lease reclamation                                                        */
   /* ---------------------------------------------------------------------- */
@@ -1103,7 +1232,14 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
         },
       });
 
-      if (updated) reclaimed += 1;
+      if (updated) {
+        reclaimed += 1;
+        this.emitLifecycle(updated.toDto(), 'LEASE_EXPIRED', {
+          attempts: task.attempts,
+          maxAttempts: task.maxAttempts,
+          exhausted,
+        });
+      }
     }
 
     return reclaimed;

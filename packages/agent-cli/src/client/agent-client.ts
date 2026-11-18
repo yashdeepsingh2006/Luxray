@@ -9,12 +9,6 @@ import type {
   AgentErrorMessage,
   AgentRevokedMessage,
   AgentStatusMessage,
-  AgentTaskCancelMessage,
-  AgentTaskNackMessage,
-  AgentTaskOfferMessage,
-  AgentTaskPauseMessage,
-  AgentTaskRenewedMessage,
-  AgentTaskClientMessage,
 } from '@luxray/shared';
 
 export type AgentClientState =
@@ -39,11 +33,6 @@ export interface AgentClientOptions {
   onConnected?: (msg: AgentConnectedMessage) => void;
   onHeartbeatAck?: (msg: AgentHeartbeatAckMessage) => void;
   onRevoked?: (msg: AgentRevokedMessage) => void;
-  onTaskOffer?: (msg: AgentTaskOfferMessage) => void;
-  onTaskCancel?: (msg: AgentTaskCancelMessage) => void;
-  onTaskPause?: (msg: AgentTaskPauseMessage) => void;
-  onTaskRenewed?: (msg: AgentTaskRenewedMessage) => void;
-  onTaskNack?: (msg: AgentTaskNackMessage) => void;
   onError?: (err: Error) => void;
   onDisconnect?: (code: number, reason: string) => void;
   logger?: {
@@ -104,24 +93,6 @@ export class AgentClient {
 
   public isConnected(): boolean {
     return this.state === 'connected' && this.ws?.readyState === WebSocket.OPEN;
-  }
-
-  /**
-   * Sends a task-channel frame. Returns false when the socket is not open;
-   * the executor treats that as a transient gap and lets the lease expire if
-   * the connection never returns.
-   */
-  public sendTaskMessage(message: AgentTaskClientMessage): boolean {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || this.state !== 'connected') {
-      return false;
-    }
-    try {
-      this.ws.send(JSON.stringify(message));
-      return true;
-    } catch (err) {
-      this.logger.warn('Failed to send task message:', (err as Error).message);
-      return false;
-    }
   }
 
   /**
@@ -272,35 +243,9 @@ export class AgentClient {
         break;
       }
 
-      case 'task.offer': {
-        this.options.onTaskOffer?.(msg);
-        break;
-      }
-
-      case 'task.cancel': {
-        this.options.onTaskCancel?.(msg);
-        break;
-      }
-
-      case 'task.pause': {
-        this.options.onTaskPause?.(msg);
-        break;
-      }
-
-      case 'task.renewed': {
-        this.options.onTaskRenewed?.(msg);
-        break;
-      }
-
-      case 'task.nack': {
-        this.logger.warn(
-          `Task ${msg.taskId} rejected [${msg.code}]: ${msg.message}${msg.retryable ? ' (retryable)' : ''}`,
-        );
-        this.options.onTaskNack?.(msg);
-        break;
-      }
-
       default:
+        // Task frames do not travel over this socket any more. One arriving
+        // here is either a stale server or a bug worth noticing.
         this.logger.debug('Unhandled message type:', (msg as any).type);
     }
   }

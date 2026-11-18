@@ -228,6 +228,43 @@ export const MIGRATIONS: readonly Migration[] = [
         WHERE created_by_agent_id IS NOT NULL;
     `,
   },
+  {
+    id: '005_exploration_task_pages',
+    sql: `
+      -- Page observations streamed by the agent while it crawls. The agent's
+      -- artifact directory stays the full record; this table is what the
+      -- dashboard queries, so it carries no headers, bodies or cookies.
+      --
+      -- The key is (task_id, url): a URL is observed at most once per task, and
+      -- Kafka redelivery must not create a second row. Sequence is display
+      -- order only, because a crashed browser restarts numbering at one while
+      -- re-observing pages that already exist.
+      CREATE TABLE exploration_task_pages (
+        task_id          text    NOT NULL REFERENCES exploration_tasks(id) ON DELETE CASCADE,
+        workspace_id     text    NOT NULL,
+        sequence         integer NOT NULL,
+        url              text    NOT NULL,
+        depth            integer NOT NULL,
+        http_status      integer,
+        title            text,
+        fingerprint      text    NOT NULL,
+        duplicate_of     text,
+        links_found      integer NOT NULL,
+        transactions     integer NOT NULL,
+        duration_ms      integer NOT NULL,
+        auth_required    boolean NOT NULL,
+        error            text,
+        observed_at      bigint  NOT NULL,
+        received_at      bigint  NOT NULL DEFAULT (extract(epoch FROM now()) * 1000)::bigint,
+        PRIMARY KEY (task_id, url),
+        CONSTRAINT exploration_task_pages_sequence_chk CHECK (sequence >= 1),
+        CONSTRAINT exploration_task_pages_depth_chk CHECK (depth >= 0)
+      );
+
+      CREATE INDEX exploration_task_pages_workspace_idx
+        ON exploration_task_pages (workspace_id, task_id, observed_at);
+    `,
+  },
 ];
 
 export interface AgentRow {
@@ -346,4 +383,23 @@ export interface ExplorationTaskCheckpointRow {
   readonly label: string;
   readonly state: Record<string, unknown>;
   readonly created_at: string | number;
+}
+
+export interface ExplorationTaskPageRow {
+  readonly task_id: string;
+  readonly workspace_id: string;
+  readonly sequence: number;
+  readonly url: string;
+  readonly depth: number;
+  readonly http_status: number | null;
+  readonly title: string | null;
+  readonly fingerprint: string;
+  readonly duplicate_of: string | null;
+  readonly links_found: number;
+  readonly transactions: number;
+  readonly duration_ms: number;
+  readonly auth_required: boolean;
+  readonly error: string | null;
+  readonly observed_at: string | number;
+  readonly received_at: string | number;
 }

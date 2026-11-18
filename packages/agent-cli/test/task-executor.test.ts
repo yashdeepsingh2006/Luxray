@@ -17,6 +17,7 @@ function makeTask(overrides: Partial<ExplorationTask> = {}): ExplorationTask {
     id: 'task_1',
     workspaceId: 'ws_1',
     createdByUserId: 'usr_1',
+    createdByAgentId: null,
     name: 'Test task',
     startUrl: 'https://test-job.luxray.invalid/',
     jobType: 'TEST',

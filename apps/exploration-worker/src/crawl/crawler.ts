@@ -1,14 +1,19 @@
 import type { Page } from 'playwright';
 import type { CapturedTransaction } from '@luxray/shared';
 import { signIn, type LoginResult, type SiteCredentials } from '../auth/login.js';
-import type { TaskBrowser } from '../browser/task-browser.js';
+import type { AuthCookie, TaskBrowser } from '../browser/task-browser.js';
 import { readPageSnapshot, structuralFingerprint } from '../browser/page-snapshot.js';
 import { TaskCapture } from '../browser/task-capture.js';
 import { ExplorationAbortedError } from '../errors.js';
 import { Frontier } from './frontier.js';
 import { canonicalizeUrl } from './url-canonicalizer.js';
 import { isUrlInScope, type CrawlScope } from './url-policy.js';
-import { type ExplorationLimits, type ExplorationRun, type PageObservation } from './types.js';
+import {
+  type AuthenticationSummary,
+  type ExplorationLimits,
+  type ExplorationRun,
+  type PageObservation,
+} from './types.js';
 
 export interface CrawlLogger {
   info: (...args: unknown[]) => void;
@@ -16,13 +21,25 @@ export interface CrawlLogger {
   debug: (...args: unknown[]) => void;
 }
 
-/** Operator-supplied sign-in, applied once before the first page is observed. */
+/**
+ * Operator-supplied authentication, applied before the first page is observed.
+ *
+ * Two shapes are supported and they are deliberately exclusive: a form sign-in
+ * is a sequence of interactions, while auth keys are values the browser sends
+ * with every request. Passing both would make it ambiguous which one the site
+ * actually accepted, and the run record has to say something true.
+ */
 export interface CrawlAuthOptions {
-  readonly credentials: SiteCredentials;
+  /** Form sign-in. */
+  readonly credentials?: SiteCredentials;
   /** Defaults to the crawl's start URL. */
   readonly loginUrl?: string;
   readonly submitTimeoutMs?: number;
   readonly manualAssist?: () => Promise<void>;
+  /** Arbitrary request headers, e.g. `Authorization: Bearer …`. */
+  readonly headers?: Readonly<Record<string, string>>;
+  /** Cookies installed on the task context before the first navigation. */
+  readonly cookies?: readonly AuthCookie[];
 }
 
 export interface CrawlOptions {
@@ -31,6 +48,14 @@ export interface CrawlOptions {
   readonly signal?: AbortSignal;
   readonly onProgress?: (percent: number, message: string) => void;
   readonly onCheckpoint?: (label: string, state: Record<string, unknown>) => void;
+  /**
+   * Fires once per observation, in visit order.
+   *
+   * A transport failure here must never abort a crawl: the artifact directory
+   * is still the full record, and the page can be replayed from it. The crawler
+   * therefore swallows hook errors and logs them.
+   */
+  readonly onPage?: (page: PageObservation, sequence: number) => void;
   readonly logger?: CrawlLogger;
   readonly auth?: CrawlAuthOptions;
   /** Restore a saved session instead of signing in. */
@@ -68,7 +93,7 @@ export class DeterministicCrawler {
   ) {}
 
   public async run(startUrl: string): Promise<CrawlOutcome> {
-    const { limits, scope, signal, onProgress, onCheckpoint, logger } = this.options;
+    const { limits, scope, signal, onProgress, onCheckpoint, onPage, logger } = this.options;
 
     const canonicalStart = canonicalizeUrl(startUrl);
     if (!canonicalStart) {
@@ -80,26 +105,54 @@ export class DeterministicCrawler {
       );
     }
 
+    const authOptions = this.options.auth;
+    const authHeaders = authOptions?.headers ?? {};
+    const authCookies = authOptions?.cookies ?? [];
+    const headerCount = Object.keys(authHeaders).length;
+    const keyAuth = headerCount > 0 || authCookies.length > 0;
+    const formAuth = Boolean(authOptions?.credentials);
+
+    if (keyAuth && formAuth) {
+      throw new Error(
+        'Pass either sign-in credentials (--login-url/--username) or auth keys ' +
+          '(--auth-header/--auth-cookie), not both.',
+      );
+    }
+
     const context = await this.browser.openTaskContext({
       storageState: this.options.storageStatePath,
+      headers: authHeaders,
+      cookies: authCookies,
+      cookieUrl: canonicalStart,
     });
+
+    let authentication: AuthenticationSummary | null = keyAuth
+      ? {
+          strategy: headerCount > 0 ? 'headers' : 'cookies',
+          loginUrl: null,
+          finalUrl: null,
+          cookies: authCookies.length,
+          headers: headerCount,
+        }
+      : this.options.storageStatePath
+        ? { strategy: 'session', loginUrl: null, finalUrl: null, cookies: null, headers: 0 }
+        : null;
 
     // Sign in before the crawl page exists. The sign-in runs on its own page,
     // so the credential POST is never attributed to a crawl window or written
     // to the artifacts.
-    let authentication: LoginResult | null = null;
-    const signInOptions = this.options.auth;
-    if (signInOptions) {
-      const loginUrl = signInOptions.loginUrl ?? canonicalStart;
+    if (formAuth && authOptions?.credentials) {
+      const loginUrl = authOptions.loginUrl ?? canonicalStart;
       onProgress?.(0, `Signing in at ${loginUrl}`);
       logger?.info(`Signing in at ${loginUrl} before crawling.`);
+      let signedIn: LoginResult;
       try {
-        authentication = await signIn(context, {
+        signedIn = await signIn(context, {
           loginUrl,
-          credentials: signInOptions.credentials,
+          credentials: authOptions.credentials,
           pageTimeoutMs: limits.pageTimeoutMs,
-          submitTimeoutMs: signInOptions.submitTimeoutMs,
-          manualAssist: signInOptions.manualAssist,
+          submitTimeoutMs: authOptions.submitTimeoutMs,
+          manualAssist: authOptions.manualAssist,
           signal,
           logger,
         });
@@ -108,7 +161,13 @@ export class DeterministicCrawler {
         throw err;
       }
 
-      const signedIn = authentication;
+      authentication = {
+        strategy: signedIn.strategy,
+        loginUrl: signedIn.loginUrl,
+        finalUrl: signedIn.finalUrl,
+        cookies: signedIn.cookies,
+        headers: 0,
+      };
       logger?.info(
         `Signed in (${signedIn.strategy}); ${signedIn.cookies} cookie(s) in the task context.`,
       );
@@ -122,6 +181,10 @@ export class DeterministicCrawler {
         }
       }
     }
+
+    // A crawl with no auth at all is expected to meet sign-in walls; it must
+    // mark them instead of counting the login form as the page it asked for.
+    const anonymous = authentication === null;
 
     const page = await context.newPage();
     const capture = await TaskCapture.attach(context, page);
@@ -171,6 +234,7 @@ export class DeterministicCrawler {
           entry.depth,
           fingerprints,
           signal,
+          anonymous,
         );
         pages.push(observation);
         transactionsCaptured += observation.transactions;
@@ -183,15 +247,27 @@ export class DeterministicCrawler {
         const recorded: PageObservation = { ...observation, linksQueued: queued };
         pages[pages.length - 1] = recorded;
 
+        if (onPage) {
+          try {
+            onPage(recorded, pages.length);
+          } catch (err) {
+            logger?.warn(
+              `Page hook failed for ${entry.url}: ${(err as Error).message}. Continuing the crawl.`,
+            );
+          }
+        }
+
         const percent = Math.min(
           95,
           Math.floor((pages.length / Math.max(1, limits.maxPages)) * 100),
         );
-        const suffix = observation.error
-          ? ` (failed: ${observation.error})`
-          : observation.duplicateOf
-            ? ` (duplicate template of ${observation.duplicateOf}, links not followed)`
-            : ` (+${queued} links, ${observation.transactions} requests)`;
+        const suffix = observation.authRequired
+          ? ' (authentication required; skipped)'
+          : observation.error
+            ? ` (failed: ${observation.error})`
+            : observation.duplicateOf
+              ? ` (duplicate template of ${observation.duplicateOf}, links not followed)`
+              : ` (+${queued} links, ${observation.transactions} requests)`;
         onProgress?.(percent, `page ${pages.length}/${limits.maxPages} — ${entry.url}${suffix}`);
         logger?.info(`[${pages.length}/${limits.maxPages}] ${entry.url}${suffix}`);
 
@@ -227,14 +303,7 @@ export class DeterministicCrawler {
           limits,
           artifactDir: '',
           truncatedByLimit,
-          authentication: authentication
-            ? {
-                strategy: authentication.strategy,
-                loginUrl: authentication.loginUrl,
-                finalUrl: authentication.finalUrl,
-                cookies: authentication.cookies,
-              }
-            : null,
+          authentication: authentication,
         },
         pages,
         scope,
@@ -255,6 +324,7 @@ export class DeterministicCrawler {
     depth: number,
     fingerprints: Map<string, string>,
     signal: AbortSignal | undefined,
+    anonymous: boolean,
   ): Promise<ObservationResult> {
     const { limits, scope } = this.options;
     const observedAt = Date.now();
@@ -266,6 +336,7 @@ export class DeterministicCrawler {
     let fingerprint = 'unavailable';
     let duplicateOf: string | null = null;
     let error: string | null = null;
+    let authRequired = false;
 
     try {
       const response = await page.goto(url, {
@@ -287,6 +358,12 @@ export class DeterministicCrawler {
       title = snapshot.title;
       hrefs = snapshot.links;
       fingerprint = structuralFingerprint(snapshot.structure);
+
+      // Only an unauthenticated crawl can be "walled": with a session or keys,
+      // a password field is ordinary page content (change password, admin).
+      authRequired =
+        anonymous &&
+        (snapshot.hasPasswordField || isAuthRedirect(url, page.url()));
     } catch (err) {
       if (signal?.aborted || err instanceof ExplorationAbortedError) {
         throw new ExplorationAbortedError();
@@ -294,7 +371,9 @@ export class DeterministicCrawler {
       error = errorMessage(err);
     }
 
-    if (error === null) {
+    // A walled page is not the page the frontier asked for, and its links lead
+    // back into the gate. It is recorded as gated rather than expanded.
+    if (error === null && !authRequired) {
       const seenOn = fingerprints.get(fingerprint);
       if (seenOn === undefined) {
         fingerprints.set(fingerprint, url);
@@ -305,7 +384,7 @@ export class DeterministicCrawler {
 
     const transactions = capture.endPage();
     const nextUrls =
-      duplicateOf === null && error === null
+      duplicateOf === null && error === null && !authRequired
         ? this.resolveLinks(hrefs, url, scope)
         : [];
 
@@ -324,6 +403,7 @@ export class DeterministicCrawler {
         durationMs: Date.now() - observedAt,
         observedAt,
         error,
+        authRequired: authRequired,
       },
       nextUrls,
     };
@@ -351,4 +431,24 @@ export class DeterministicCrawler {
 function errorMessage(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
   return message.length > 500 ? `${message.slice(0, 500)}…` : message;
+}
+
+/**
+ * Sign-in paths seen in the wild, as a path segment.
+ *
+ * Kept narrow on purpose: `/account` or `/auth-docs` are ordinary pages, so the
+ * segment must be one of these exact names. A false positive would hide a page
+ * from the crawl, which is worse than crawling one login form.
+ */
+const AUTH_PATH_SEGMENT =
+  /(?:^|\/)(?:login|log-in|log_in|signin|sign-in|sign_in|sso|session|oauth2?|authorize)(?:\/|$)/i;
+
+/** True when a navigation was redirected to a sign-in route. */
+function isAuthRedirect(requestedUrl: string, finalUrl: string): boolean {
+  if (finalUrl === requestedUrl) return false;
+  try {
+    return AUTH_PATH_SEGMENT.test(new URL(finalUrl).pathname);
+  } catch {
+    return false;
+  }
 }

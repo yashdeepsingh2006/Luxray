@@ -4,7 +4,6 @@ import {
   OnModuleInit,
   OnModuleDestroy,
   Logger,
-  HttpException,
 } from '@nestjs/common';
 import { WebSocketServer, WebSocket } from 'ws';
 import type { IncomingMessage } from 'node:http';
@@ -31,18 +30,18 @@ interface ActiveConnection {
 }
 
 /**
- * Task channel implemented by the tasks module. The gateway owns transport and
- * authentication only; it must not make scheduling or lease decisions.
+ * Lifecycle hooks implemented by the tasks module.
+ *
+ * Task traffic itself no longer crosses this socket: offers, control frames and
+ * reports travel over Kafka, where the durable task row remains the authority.
+ * The gateway owns transport and authentication only, so the only thing it has
+ * left to report is presence.
  */
-export interface AgentTaskHandler {
+export interface AgentLifecycleHandler {
   /** Called after a successful handshake, so pending offers can be replayed. */
   onAgentConnected(agent: { readonly id: string; readonly workspaceId: string }): Promise<void> | void;
   /** Called when the authenticated socket closes. */
   onAgentDisconnected?(agentId: string): void;
-  handleTaskMessage(
-    agent: { readonly id: string; readonly workspaceId: string },
-    message: AgentTaskClientMessage,
-  ): Promise<void>;
 }
 
 const AGENT_TASK_CLIENT_TYPES: ReadonlySet<string> = new Set<AgentTaskClientMessage['type']>([
@@ -72,7 +71,7 @@ export class AgentsWebSocketServer implements OnModuleInit, OnModuleDestroy {
   private sweepTimer: NodeJS.Timeout | null = null;
   private unsubscribeRevocation: (() => void) | null = null;
   private unsubscribeRotation: (() => void) | null = null;
-  private taskHandler: AgentTaskHandler | null = null;
+  private lifecycleHandler: AgentLifecycleHandler | null = null;
   /**
    * Per-connection promise chain. Messages are executed one at a time in the
    * order they arrived, which is what makes acknowledgement followed by a
@@ -171,24 +170,11 @@ export class AgentsWebSocketServer implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * Installs the task channel. Registered by the tasks module at startup; the
-   * gateway deliberately does not depend on it at construction time.
+   * Installs the lifecycle hooks. Registered by the tasks module at startup;
+   * the gateway deliberately does not depend on it at construction time.
    */
-  public setTaskHandler(handler: AgentTaskHandler | null): void {
-    this.taskHandler = handler;
-  }
-
-  /** Sends a server task message. Returns false when the agent is not online. */
-  public sendToAgent(agentId: string, message: object): boolean {
-    const active = this.activeConnections.get(agentId);
-    if (!active || active.ws.readyState !== WebSocket.OPEN) return false;
-    try {
-      active.ws.send(JSON.stringify(message));
-      return true;
-    } catch (err) {
-      this.logger.warn(`Failed to send task message to ${agentId}: ${(err as Error).message}`);
-      return false;
-    }
+  public setLifecycleHandler(handler: AgentLifecycleHandler | null): void {
+    this.lifecycleHandler = handler;
   }
 
   public isAgentConnected(agentId: string): boolean {
@@ -349,11 +335,20 @@ export class AgentsWebSocketServer implements OnModuleInit, OnModuleDestroy {
   private async handleMessage(
     ws: WebSocket,
     connectionId: string,
-    agent: AuthenticatedAgent,
+    _agent: AuthenticatedAgent,
     msg: AgentProtocolMessage,
   ): Promise<void> {
     if (isAgentTaskClientMessage(msg)) {
-      await this.handleTaskMessage(ws, agent, msg);
+      // The socket is no longer a task channel. A nack over the same socket is
+      // the only way the sender learns its report went nowhere: silently
+      // dropping it would leave the lease to expire with no explanation.
+      this.sendTaskNack(
+        ws,
+        msg,
+        'WRONG_TRANSPORT',
+        'Task reports must be published to Kafka (luxray.agent.reports), not sent over this socket.',
+        false,
+      );
       return;
     }
 
@@ -369,55 +364,6 @@ export class AgentsWebSocketServer implements OnModuleInit, OnModuleDestroy {
       default: {
         this.sendError(ws, 'UNKNOWN_MESSAGE_TYPE', `Unknown message type: ${msg.type}`);
       }
-    }
-  }
-
-  /**
-   * Validates transport-level identity, then delegates every lease decision to
-   * the task channel. Errors become a `task.nack`, which the agent uses to
-   * stop execution when it has been fenced out.
-   *
-   * Identity comes from this socket's completed handshake, not from the live
-   * connection registry: inbound frames are serialized through a promise chain,
-   * so a terminal report can still be queued when the peer's close frame is
-   * processed. Consulting `activeConnections` there rejected an already
-   * authenticated completion as UNAUTHENTICATED and left the task RUNNING. The
-   * lease token, validated against the stored row, is the real authority.
-   */
-  private async handleTaskMessage(
-    ws: WebSocket,
-    agent: AuthenticatedAgent,
-    msg: AgentTaskClientMessage,
-  ): Promise<void> {
-    if (msg.agentId !== agent.id) {
-      this.sendTaskNack(ws, msg, 'UNAUTHENTICATED', 'Task message rejected for this connection.', false);
-      return;
-    }
-
-    if (!this.taskHandler) {
-      this.sendTaskNack(ws, msg, 'TASK_CHANNEL_UNAVAILABLE', 'Task execution is not enabled.', true);
-      return;
-    }
-
-    try {
-      await this.taskHandler.handleTaskMessage(
-        { id: agent.id, workspaceId: agent.workspaceId },
-        msg,
-      );
-    } catch (err) {
-      const code =
-        err instanceof HttpException && err.getStatus() === 404
-          ? 'TASK_NOT_FOUND'
-          : err instanceof HttpException && err.getStatus() === 409
-            ? 'LEASE_CONFLICT'
-            : err instanceof HttpException && err.getStatus() === 400
-              ? 'INVALID_TASK_MESSAGE'
-              : 'TASK_ACTION_FAILED';
-
-      // Fencing and validation errors will not succeed on retry. Transport or
-      // internal errors might, so they are marked retryable.
-      const retryable = code === 'TASK_ACTION_FAILED';
-      this.sendTaskNack(ws, msg, code, this.errorMessage(err), retryable);
     }
   }
 
@@ -454,19 +400,6 @@ export class AgentsWebSocketServer implements OnModuleInit, OnModuleDestroy {
       }
     }
   }
-
-  private errorMessage(err: unknown): string {
-    if (!(err instanceof Error)) return 'Task action failed.';
-    if (!(err instanceof HttpException)) return err.message;
-
-    const response = err.getResponse();
-    if (typeof response === 'string') return response;
-    const message = (response as { message?: unknown }).message;
-    if (Array.isArray(message)) return message.join('; ');
-    if (typeof message === 'string') return message;
-    return err.message;
-  }
-
 
   /**
    * Returns the authenticated agent id, or null when the handshake failed.
@@ -532,11 +465,11 @@ export class AgentsWebSocketServer implements OnModuleInit, OnModuleDestroy {
       ws.send(JSON.stringify(ack));
       this.logger.log(`Agent connected & verified: ${agent.name} (${agent.id})`);
 
-      if (this.taskHandler) {
+      if (this.lifecycleHandler) {
         // After the connected frame, so the agent knows the socket is usable
         // before offers arrive. Failure to dispatch must not fail the handshake.
         void Promise.resolve(
-          this.taskHandler.onAgentConnected({ id: agent.id, workspaceId: agent.workspaceId }),
+          this.lifecycleHandler.onAgentConnected({ id: agent.id, workspaceId: agent.workspaceId }),
         ).catch((err: unknown) => {
           this.logger.error(
             `Failed to dispatch pending tasks to ${agent.id}: ${(err as Error).message}`,
@@ -598,7 +531,7 @@ export class AgentsWebSocketServer implements OnModuleInit, OnModuleDestroy {
         this.logger.error(`Failed to record disconnection for ${agentId}: ${(err as Error).message}`);
       });
       try {
-        this.taskHandler?.onAgentDisconnected?.(agentId);
+        this.lifecycleHandler?.onAgentDisconnected?.(agentId);
       } catch (err) {
         this.logger.error(`Disconnect handler failed for ${agentId}: ${(err as Error).message}`);
       }

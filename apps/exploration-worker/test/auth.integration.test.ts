@@ -264,6 +264,14 @@ describe('signed-in exploration', () => {
     // `/private` also answers 200 after redirecting to the login page, so the
     // title is what proves the restored session was used.
     assert.equal(outcome.run.pages[0]?.title, 'Dashboard');
-    assert.equal(outcome.run.summary.authentication ?? null, null);
+    // The run must say the session was restored: "no credential prompt" and
+    // "anonymous crawl" are different facts, and only one is true here.
+    assert.deepEqual(outcome.run.summary.authentication, {
+      strategy: 'session',
+      loginUrl: null,
+      finalUrl: null,
+      cookies: null,
+      headers: 0,
+    });
   });
 });

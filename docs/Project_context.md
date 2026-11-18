@@ -638,7 +638,10 @@ Redis/BullMQ should be used for dispatch and scheduling, not as the only source 
 
 S3-compatible storage should hold large artifacts and payloads.
 
-No Kafka.
+Kafka was originally ruled out. That decision was revised: Kafka now carries
+agent commands, reports, page results and lifecycle events, while PostgreSQL
+remains the source of truth for task state and leases. The transport is never the
+authority, so the queue is still not the only record of a task.
 
 Prisma was proposed, but must be evaluated against the actual existing repository and persistence decisions.
 
@@ -1175,7 +1178,9 @@ These constraints should be respected throughout future development.
 6. Browser crashes must not be treated as resumable in-memory sessions.
 7. Recovery should reconstruct state from checkpoints.
 8. Actions must be idempotent or reconciled after recovery.
-9. No Kafka.
+9. Kafka is the agent transport for commands, reports, page results and lifecycle
+   events, but never the authority: the PostgreSQL lease alone decides who may
+   execute a task (revised from this document's original "no Kafka").
 10. Do not introduce Prisma without inspecting and justifying the persistence architecture.
 11. Do not introduce unnecessary dependencies.
 12. Do not call LLMs for deterministic tasks.

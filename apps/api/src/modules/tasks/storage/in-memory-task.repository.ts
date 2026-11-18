@@ -1,8 +1,10 @@
 import * as crypto from 'node:crypto';
 import type {
+  CrawlPageResult,
   ExplorationTaskCheckpoint,
   ExplorationTaskEvent,
   ExplorationTaskEventType,
+  ExplorationTaskPage,
   ExplorationTaskProgress,
 } from '@luxray/shared';
 import { ExplorationTaskEntity } from '../domain/exploration-task.entity';
@@ -36,6 +38,7 @@ export class InMemoryTaskRepository implements ExplorationTaskRepository {
   private readonly idempotency = new Map<string, string>();
   private readonly events = new Map<string, ExplorationTaskEvent[]>();
   private readonly checkpoints = new Map<string, ExplorationTaskCheckpoint[]>();
+  private readonly pages = new Map<string, ExplorationTaskPage[]>();
 
   public async create(
     input: CreateTaskInput,
@@ -293,11 +296,63 @@ export class InMemoryTaskRepository implements ExplorationTaskRepository {
       .slice(0, limit);
   }
 
+  public async listPages(
+    workspaceId: string,
+    taskId: string,
+    limit: number,
+  ): Promise<readonly ExplorationTaskPage[]> {
+    const task = this.tasks.get(taskId);
+    if (!task || task.workspaceId !== workspaceId) return [];
+    return [...(this.pages.get(taskId) ?? [])]
+      .sort((a, b) => a.sequence - b.sequence)
+      .slice(0, limit);
+  }
+
+  public async appendPages(
+    workspaceId: string,
+    taskId: string,
+    incoming: readonly CrawlPageResult[],
+  ): Promise<number> {
+    if (incoming.length === 0) return 0;
+    const task = this.tasks.get(taskId);
+    if (!task || task.workspaceId !== workspaceId) return 0;
+
+    const stored = this.pages.get(taskId) ?? [];
+    // The URL is the idempotency key, matching the Postgres primary key: a
+    // URL is observed at most once per task, while the sequence restarts when a
+    // crashed browser retries and re-observes pages that already exist.
+    const seen = new Set(stored.map((page) => page.url));
+    let inserted = 0;
+    for (const page of incoming) {
+      if (seen.has(page.url)) continue;
+      seen.add(page.url);
+      stored.push({
+        taskId,
+        sequence: page.sequence,
+        url: page.url,
+        depth: page.depth,
+        httpStatus: page.httpStatus,
+        title: page.title,
+        duplicateOf: page.duplicateOf,
+        linksFound: page.linksFound,
+        transactions: page.transactions,
+        durationMs: page.durationMs,
+        authRequired: page.authRequired,
+        error: page.error,
+        observedAt: page.observedAt,
+      });
+      inserted += 1;
+    }
+    this.pages.set(taskId, stored);
+    return inserted;
+  }
+
   public async clear(): Promise<void> {
     this.tasks.clear();
     this.idempotency.clear();
     this.events.clear();
     this.checkpoints.clear();
+    this.pages.clear();
   }
 
   private indexKey(workspaceId: string, key: string): string {

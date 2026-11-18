@@ -17,6 +17,7 @@
   "dependencies": {
     "@luxray/exploration-worker": "workspace:*",
     "@luxray/shared": "workspace:*",
+    "@luxray/streaming": "workspace:*",
     "ws": "^8.18.0"
   },
   "devDependencies": {

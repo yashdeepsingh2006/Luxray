@@ -15,6 +15,7 @@ import type {
   ExplorationTask,
   ExplorationTaskCheckpoint,
   ExplorationTaskEvent,
+  ExplorationTaskPage,
   ListExplorationTasksResponse,
 } from '@luxray/shared';
 import { CurrentPrincipal } from '../../identity/current-principal.decorator';
@@ -96,6 +97,21 @@ export class ExplorationTasksController {
     @Param('taskId') taskId: string,
   ): Promise<{ checkpoints: readonly ExplorationTaskCheckpoint[] }> {
     return { checkpoints: await this.tasks.listTaskCheckpoints(workspaceId, taskId) };
+  }
+
+  /**
+   * Pages observed by the crawl, in visit order.
+   *
+   * The agent streams each page to Kafka as it happens; this endpoint reads the
+   * copy the control plane stored, so a dashboard shows progress without
+   * holding a stream consumer of its own.
+   */
+  @Get(':taskId/pages')
+  public async pages(
+    @Param('workspaceId') workspaceId: string,
+    @Param('taskId') taskId: string,
+  ): Promise<{ pages: readonly ExplorationTaskPage[] }> {
+    return { pages: await this.tasks.listTaskPages(workspaceId, taskId) };
   }
 
   @Post(':taskId/cancel')

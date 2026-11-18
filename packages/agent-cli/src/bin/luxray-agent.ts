@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 import * as os from 'node:os';
 import * as readline from 'node:readline/promises';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { CredentialVault, type StoredAgentCredentials } from '../vault/credential-vault.js';
 import { AgentClient } from '../client/agent-client.js';
+import { TaskStream } from '../client/task-stream.js';
+import { streamConfigFromEnv } from '@luxray/streaming';
 import { TaskExecutor, type JobFinishedInfo } from '../execution/task-executor.js';
 import {
   createExplorationRunner,
@@ -205,9 +207,12 @@ Options for 'explore':
   --username <name>            Site username/email (prompts if omitted)
   --password-stdin             Read the site password from stdin
   --auth-timeout-ms <ms>       Time allowed for the site to accept the form (default 30000)
+  --auth-header <h>            Send one request header, e.g. "Authorization: Bearer ..."
+  --auth-headers-json <json>   Add several headers as a JSON object (or @path to a file)
+  --auth-cookie <c>            Install cookies, e.g. "session=abc; csrftoken=xyz"
   --auth-state <file>          Reuse a saved session instead of signing in
   --save-auth-state <file>     Write the session to a file after signing in
-  --no-auth                    Never prompt for a site sign-in
+  --no-auth                    Never send auth; crawl public pages and skip sign-in walls
   --api <url>                  API base URL (defaults to the stored one)
   --name <name>                Task name shown in the dashboard
   --config <path>              Path to credentials file
@@ -252,6 +257,8 @@ Environment Variables:
   LUXRAY_PASSWORD      Account password (discouraged; prefer --password-stdin)
   LUXRAY_SITE_USERNAME Target-site username for --login-url crawls
   LUXRAY_SITE_PASSWORD Target-site password (discouraged; prefer --password-stdin)
+  LUXRAY_AUTH_HEADER   Request header for protected pages ("Name: value")
+  LUXRAY_AUTH_COOKIE   Cookie header for protected pages ("name=value; ...")
   LUXRAY_CREDENTIALS_PATH Custom credentials file location
 `);
 }
@@ -298,11 +305,6 @@ async function askLine(question: string): Promise<string> {
   }
 }
 
-async function askYesNo(question: string): Promise<boolean> {
-  const answer = (await askLine(question)).toLowerCase();
-  return answer === 'y' || answer === 'yes';
-}
-
 /** `--flag value` omits the value, so `--flag` alone must not read as a path. */
 function flagValue(flags: Record<string, string>, name: string): string | undefined {
   const value = flags[name];
@@ -310,12 +312,84 @@ function flagValue(flags: Record<string, string>, name: string): string | undefi
   return value;
 }
 
+/** Parses one `Name: value` header. The value is never echoed back in errors. */
+function parseAuthHeader(raw: string): { name: string; value: string } {
+  const index = raw.indexOf(':');
+  if (index <= 0) {
+    throw new Error('Auth headers must look like "Name: value".');
+  }
+  const name = raw.slice(0, index).trim();
+  const value = raw.slice(index + 1).trim();
+
+  if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name)) {
+    throw new Error(`"${name}" is not a valid HTTP header name.`);
+  }
+  if (value.length === 0) {
+    throw new Error(`Header "${name}" has an empty value.`);
+  }
+  return { name, value };
+}
+
+/** Parses a `name=value; name2=value2` cookie header into context cookies. */
+function parseAuthCookies(raw: string): Array<{ name: string; value: string }> {
+  const cookies: Array<{ name: string; value: string }> = [];
+  for (const part of raw.split(';')) {
+    const trimmed = part.trim();
+    if (trimmed.length === 0) continue;
+    const index = trimmed.indexOf('=');
+    if (index <= 0) {
+      throw new Error('Auth cookies must look like "name=value; name2=value2".');
+    }
+    const name = trimmed.slice(0, index).trim();
+    const value = trimmed.slice(index + 1).trim();
+    if (name.length === 0 || value.length === 0) {
+      throw new Error(`Cookie "${name || '(unnamed)'}" has an empty name or value.`);
+    }
+    cookies.push({ name, value });
+  }
+  return cookies;
+}
+
+/** `--auth-headers-json` accepts an inline object or `@path` to a JSON file. */
+function parseAuthHeadersJson(raw: string): Record<string, string> {
+  let text = raw;
+  if (raw.startsWith('@')) {
+    const path = raw.slice(1);
+    if (!existsSync(path)) throw new Error(`Auth headers file not found: ${path}`);
+    text = readFileSync(path, 'utf8');
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (error) {
+    throw new Error(`--auth-headers-json is not valid JSON: ${(error as Error).message}`);
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('--auth-headers-json must be a JSON object of header names to values.');
+  }
+
+  const headers: Record<string, string> = {};
+  for (const [name, value] of Object.entries(parsed as Record<string, unknown>)) {
+    if (typeof value !== 'string' || value.trim().length === 0) {
+      throw new Error(`Header "${name}" must have a non-empty string value.`);
+    }
+    // Round-trip through the single-header parser so validation is identical.
+    const validated = parseAuthHeader(`${name}: ${value}`);
+    headers[validated.name] = validated.value;
+  }
+  return headers;
+}
+
 /**
- * Collects the sign-in material for a terminal-initiated crawl.
+ * Collects the auth material for a terminal-initiated crawl.
  *
- * Nothing here reaches Postgres: the password lives in this process, is typed
- * into the page, and is scrubbed from the artifacts. The only durable trace is
- * the fact that the run was authenticated.
+ * Nothing here reaches Postgres: a password is typed into the page, a header or
+ * cookie is sent with each request, and every value is scrubbed from the
+ * artifacts. The only durable trace is the fact that the run was authenticated.
+ *
+ * An empty answer means an anonymous crawl: public pages only, with sign-in
+ * walls marked instead of recorded as content.
  */
 async function resolveExploreAuth(
   flags: Record<string, string>,
@@ -339,18 +413,47 @@ async function resolveExploreAuth(
   let username = flagValue(flags, 'username') ?? process.env.LUXRAY_SITE_USERNAME ?? '';
   const passwordFromStdin = flags['password-stdin'] === 'true' || flags['password-stdin'] === '';
   const noAuth = flags['no-auth'] === 'true';
+  const explicitForm = Boolean(loginUrlFlag || username || passwordFromStdin);
 
-  const explicit = Boolean(loginUrlFlag || username || passwordFromStdin);
-  if (!explicit) {
-    if (noAuth || !process.stdin.isTTY) {
-      return saveStorageStatePath ? { saveStorageStatePath } : null;
-    }
-    const wantsSignIn = await askYesNo(
-      `Sign in to ${startUrl.hostname} before crawling? [y/N]: `,
+  const headerFlag = flagValue(flags, 'auth-header') ?? process.env.LUXRAY_AUTH_HEADER;
+  const headersJsonFlag = flagValue(flags, 'auth-headers-json');
+  const cookieFlag = flagValue(flags, 'auth-cookie') ?? process.env.LUXRAY_AUTH_COOKIE;
+  const explicitKeys = Boolean(headerFlag || headersJsonFlag || cookieFlag);
+
+  if (explicitForm && explicitKeys) {
+    throw new Error(
+      'Pass either a form sign-in (--login-url/--username/--password-stdin) or auth keys ' +
+        '(--auth-header/--auth-headers-json/--auth-cookie), not both.',
     );
-    if (!wantsSignIn) {
+  }
+
+  if (explicitKeys) {
+    return buildKeyAuth(headerFlag, headersJsonFlag, cookieFlag, saveStorageStatePath);
+  }
+
+  if (!explicitForm) {
+    if (noAuth || !process.stdin.isTTY) {
+      // Non-interactive with no keys is an anonymous crawl by definition. It is
+      // not an error: crawling a public site is the common case.
       return saveStorageStatePath ? { saveStorageStatePath } : null;
     }
+
+    console.log(`
+Authentication for ${startUrl.hostname}
+  Press Enter to crawl public pages only; pages behind a sign-in wall are skipped.
+  Credentials are held by this agent process and never reach the control plane.`);
+    const headerLine = await readSecret('Auth header (Name: value, blank = anonymous): ');
+    const cookieLine = await readSecret('Auth cookie (name=value; ..., blank = none): ');
+
+    if (headerLine.trim().length === 0 && cookieLine.trim().length === 0) {
+      return saveStorageStatePath ? { saveStorageStatePath } : null;
+    }
+    return buildKeyAuth(
+      headerLine.trim() || undefined,
+      undefined,
+      cookieLine.trim() || undefined,
+      saveStorageStatePath,
+    );
   }
 
   let password = '';
@@ -415,6 +518,39 @@ async function resolveExploreAuth(
             await askLine('Press Enter once you are signed in: ');
           },
         }),
+  };
+}
+
+/**
+ * Builds the auth-key answer from flags or prompt lines.
+ *
+ * A key that was supplied but cannot be parsed is an error, never silently
+ * dropped: crawling anonymously after an operator handed over a token would
+ * look like the token simply did not work.
+ */
+function buildKeyAuth(
+  header: string | undefined,
+  headersJson: string | undefined,
+  cookies: string | undefined,
+  saveStorageStatePath: string | undefined,
+): ExploreAuthOptions {
+  const headers: Record<string, string> = {};
+
+  if (headersJson) Object.assign(headers, parseAuthHeadersJson(headersJson));
+  if (header) {
+    const parsed = parseAuthHeader(header);
+    headers[parsed.name] = parsed.value;
+  }
+
+  const parsedCookies = cookies ? parseAuthCookies(cookies) : [];
+  if (Object.keys(headers).length === 0 && parsedCookies.length === 0) {
+    throw new Error('Auth keys were requested but no header or cookie was supplied.');
+  }
+
+  return {
+    ...(Object.keys(headers).length > 0 ? { headers } : {}),
+    ...(parsedCookies.length > 0 ? { cookies: parsedCookies } : {}),
+    ...(saveStorageStatePath ? { saveStorageStatePath } : {}),
   };
 }
 
@@ -630,17 +766,26 @@ Starting Luxray Agent:
   Artifacts:  ${artifactRoot}
 `);
 
+  const streamConfig = streamConfigFromEnv(process.env, {
+    clientId: `luxray-agent-${creds.agentId}`,
+  });
+  console.log(`  Kafka:      ${streamConfig.brokers.join(', ')}`);
+
   const worker = new ExplorationWorker({ headless });
   const explorationLogger = {
     info: (...args: unknown[]) => console.log(...args),
     warn: (...args: unknown[]) => console.warn(...args),
+    error: (...args: unknown[]) => console.error(...args),
     debug: () => {},
   };
 
   let client: AgentClient;
+  let stream: TaskStream | null = null;
   const executor = new TaskExecutor({
     agentId: creds.agentId,
-    send: (message) => client.sendTaskMessage(message),
+    // Reports leave over Kafka. The socket cannot carry them any more: the
+    // server nacks task frames with WRONG_TRANSPORT.
+    send: (message) => stream?.report(message) ?? false,
     maxConcurrentJobs: parsePositiveIntFlag(flags['max-jobs'], 1, 16),
     maxJobDurationMs: parsePositiveIntFlag(flags['max-job-ms'], 120_000, 86_400_000),
     explorationMaxDurationMs: parsePositiveIntFlag(
@@ -658,6 +803,10 @@ Starting Luxray Agent:
       artifactRoot,
       headless,
       logger: explorationLogger,
+      onPage: (page) => {
+        // A dashboard sees the crawl while it runs instead of after it ends.
+        stream?.publishPage(page);
+      },
     }),
     // The TEST job exists so dispatch, cancellation and timeouts can be
     // exercised without a browser.
@@ -667,6 +816,20 @@ Starting Luxray Agent:
     testStepDelayMs: flags['test-step-delay-ms']
       ? parseNonNegativeIntFlag(flags['test-step-delay-ms'], 200, 60_000)
       : undefined,
+  });
+
+  stream = new TaskStream({
+    config: streamConfig,
+    agentId: creds.agentId,
+    workspaceId: creds.workspaceId,
+    handlers: {
+      onOffer: (msg) => executor.handleOffer(msg),
+      onCancel: (msg) => executor.handleCancel(msg),
+      onPause: (msg) => executor.handlePause(msg),
+      onRenewed: (msg) => executor.handleRenewed(msg),
+      onNack: (msg) => executor.handleNack(msg),
+    },
+    logger: explorationLogger,
   });
 
   client = new AgentClient({
@@ -683,11 +846,6 @@ Starting Luxray Agent:
         void executor.shutdown().finally(() => process.exit(1));
       }
     },
-    onTaskOffer: (msg) => executor.handleOffer(msg),
-    onTaskCancel: (msg) => executor.handleCancel(msg),
-    onTaskPause: (msg) => executor.handlePause(msg),
-    onTaskRenewed: (msg) => executor.handleRenewed(msg),
-    onTaskNack: (msg) => executor.handleNack(msg),
   });
 
   let stopping = false;
@@ -699,6 +857,9 @@ Starting Luxray Agent:
       // Abort in-flight jobs first so the server sees the lease abandoned
       // rather than a completion that races the disconnect.
       await executor.shutdown().catch(() => {});
+      // Flush the terminal report before the process disappears; the socket
+      // only needs to close after that.
+      await stream?.close().catch(() => {});
       await client.disconnect();
       await worker.dispose().catch(() => {});
       process.exit(0);
@@ -709,10 +870,23 @@ Starting Luxray Agent:
   process.on('SIGTERM', shutdown);
 
   try {
+    await stream.connect();
+  } catch (err) {
+    // No silent fallback to the socket: the socket no longer carries tasks, so
+    // an agent that "connected" without Kafka would accept work and be unable
+    // to report a byte of it.
+    console.error(`Cannot start execution: ${(err as Error).message}`);
+    await worker.dispose().catch(() => {});
+    process.exitCode = 1;
+    return;
+  }
+
+  try {
     await client.connect();
     console.log('Agent is online and waiting for exploration tasks.\nPress Ctrl+C to stop.');
   } catch (err: any) {
     console.error(`Failed to connect to gateway: ${err.message}`);
+    await stream.close().catch(() => {});
     await executor.shutdown();
     await worker.dispose().catch(() => {});
     process.exitCode = 1;
@@ -776,6 +950,9 @@ Register or import this agent first:
     : join(os.homedir(), '.luxray', 'runs');
   const apiUrl = (flags.api || flags.url || creds.apiUrl).replace(/\/$/, '');
   const wsUrl = flags.ws || creds.wsUrl;
+  const streamConfig = streamConfigFromEnv(process.env, {
+    clientId: `luxray-agent-${creds.agentId}`,
+  });
 
   // Ask before touching the network or the control plane: a crawl that needs a
   // session should fail here, at the prompt, not 13 pages into a login wall.
@@ -795,9 +972,16 @@ Register or import this agent first:
 
   const signInLine = auth?.credentials
     ? `${auth.loginUrl} (credentials used once, not stored)`
-    : auth?.storageStatePath
-      ? `saved session from ${auth.storageStatePath}`
-      : 'none (public crawl)';
+    : auth?.headers || auth?.cookies
+      ? [
+          auth.headers ? `${Object.keys(auth.headers).length} header(s)` : null,
+          auth.cookies ? `${auth.cookies.length} cookie(s)` : null,
+        ]
+          .filter((part): part is string => part !== null)
+          .join(' + ') + ' (used for this run, not stored)'
+      : auth?.storageStatePath
+        ? `saved session from ${auth.storageStatePath}`
+        : 'none (public crawl)';
 
   console.log(`
 Luxray exploration
@@ -807,6 +991,7 @@ Luxray exploration
   Artifacts:    ${artifactRoot}
   Browser:      ${headless ? 'headless' : 'visible'}
   Sign-in:      ${signInLine}
+  Kafka:        ${streamConfig.brokers.join(', ')}
   Agent:        ${creds.agentId}
 `);
 
@@ -814,6 +999,7 @@ Luxray exploration
   const logger = {
     info: (...args: unknown[]) => console.log(...args),
     warn: (...args: unknown[]) => console.warn(...args),
+    error: (...args: unknown[]) => console.error(...args),
     debug: () => {},
   };
 
@@ -832,9 +1018,10 @@ Luxray exploration
   });
 
   let client: AgentClient;
+  let stream: TaskStream | null = null;
   const executor = new TaskExecutor({
     agentId: creds.agentId,
-    send: (message) => client.sendTaskMessage(message),
+    send: (message) => stream?.report(message) ?? false,
     maxConcurrentJobs: 1,
     maxJobDurationMs: maxJobMs,
     explorationMaxDurationMs: maxJobMs,
@@ -851,6 +1038,9 @@ Luxray exploration
           }
         : undefined,
       logger,
+      onPage: (page) => {
+        stream?.publishPage(page);
+      },
       onFinished: (result) => {
         lastOutcome = result.outcome;
       },
@@ -871,6 +1061,20 @@ Luxray exploration
     },
   });
 
+  stream = new TaskStream({
+    config: streamConfig,
+    agentId: creds.agentId,
+    workspaceId: creds.workspaceId,
+    handlers: {
+      onOffer: (msg) => executor.handleOffer(msg),
+      onCancel: (msg) => executor.handleCancel(msg),
+      onPause: (msg) => executor.handlePause(msg),
+      onRenewed: (msg) => executor.handleRenewed(msg),
+      onNack: (msg) => executor.handleNack(msg),
+    },
+    logger,
+  });
+
   client = new AgentClient({
     wsUrl,
     agentId: creds.agentId,
@@ -886,11 +1090,6 @@ Luxray exploration
         void executor.shutdown().finally(() => process.exit(1));
       }
     },
-    onTaskOffer: (msg) => executor.handleOffer(msg),
-    onTaskCancel: (msg) => executor.handleCancel(msg),
-    onTaskPause: (msg) => executor.handlePause(msg),
-    onTaskRenewed: (msg) => executor.handleRenewed(msg),
-    onTaskNack: (msg) => executor.handleNack(msg),
   });
 
   let stopping = false;
@@ -902,6 +1101,7 @@ Luxray exploration
       executor.failActiveJobs('Stopped by the operator (Ctrl+C).');
       await executor.shutdown().catch(() => {});
       // Flush the failure frame before the process disappears.
+      await stream?.close().catch(() => {});
       await client.disconnect();
       await worker.dispose().catch(() => {});
       process.exit(130);
@@ -911,6 +1111,14 @@ Luxray exploration
   process.on('SIGTERM', interrupt);
 
   let exitCode = 0;
+  try {
+    await stream.connect();
+  } catch (err) {
+    console.error(`Cannot start the Kafka transport: ${(err as Error).message}`);
+    await worker.dispose().catch(() => {});
+    process.exit(1);
+  }
+
   try {
     await client.connect();
     console.log(`Connected as agent ${creds.agentId}. Creating the exploration task...`);
@@ -978,6 +1186,7 @@ Luxray exploration
     await executor.shutdown().catch(() => {});
     // Flushes the terminal frame; without this the DB can keep saying RUNNING
     // while the command exits successfully.
+    await stream?.close().catch(() => {});
     await client.disconnect();
     await worker.dispose().catch(() => {});
   }
@@ -1012,10 +1221,11 @@ Exploration completed.
 
   const authentication = summary.authentication;
   if (authentication) {
-    console.log(
-      `  Signed in:          ${authentication.strategy} at ${authentication.loginUrl} ` +
-        `(${authentication.cookies} cookie(s))`,
-    );
+    const parts: string[] = [authentication.strategy];
+    if (authentication.loginUrl) parts.push(`at ${authentication.loginUrl}`);
+    if (authentication.headers > 0) parts.push(`${authentication.headers} header(s)`);
+    if (authentication.cookies !== null) parts.push(`${authentication.cookies} cookie(s)`);
+    console.log(`  Auth:               ${parts.join(', ')}`);
   }
 }
 

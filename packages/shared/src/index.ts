@@ -1104,3 +1104,98 @@ export interface ReportExplorationTaskStatusRequest {
   /** Required while the task is leased; fences out a superseded agent. */
   readonly leaseId?: string;
 }
+
+/* ========================================================================== */
+/* Stream transport (Kafka)                                                    */
+/* ========================================================================== */
+
+/**
+ * Which stream a message belongs to. The envelope says what it is so a consumer
+ * can reject a message delivered to the wrong topic instead of acting on it.
+ */
+export type StreamKind = 'task' | 'report' | 'event' | 'result';
+
+/**
+ * Wrapper for every Kafka record.
+ *
+ * The payload is the same protocol frame the WebSocket used to carry, so the
+ * logic on both ends is unchanged. `agentId` and `workspaceId` travel with the
+ * record because a Kafka consumer has no authenticated connection to read them
+ * from: authority still comes from the leased task row, which is why a mismatched
+ * identity is rejected there rather than trusted here.
+ */
+export interface StreamEnvelope<T> {
+  readonly envelope: 1;
+  readonly kind: StreamKind;
+  readonly agentId: string;
+  readonly workspaceId: string;
+  readonly sentAt: number;
+  readonly payload: T;
+}
+
+/**
+ * One page observation as it streams out of a crawl.
+ *
+ * Exactly the fields the dashboard needs; bodies, headers and cookies stay in
+ * the agent's artifacts.
+ */
+export interface CrawlPageResult {
+  readonly taskId: string;
+  /** One-based visit order within the run. */
+  readonly sequence: number;
+  readonly url: string;
+  readonly depth: number;
+  readonly httpStatus: number | null;
+  readonly title: string | null;
+  /** Structural hash; identical templates share it. */
+  readonly fingerprint: string;
+  readonly duplicateOf: string | null;
+  readonly linksFound: number;
+  readonly transactions: number;
+  readonly durationMs: number;
+  readonly observedAt: number;
+  readonly error: string | null;
+  /** True when the page showed a sign-in wall instead of its content. */
+  readonly authRequired: boolean;
+}
+
+/**
+ * A page observation as stored by the control plane.
+ *
+ * Same facts as {@link CrawlPageResult}, minus the run that produced it: this is
+ * what `GET .../tasks/:id/pages` returns.
+ */
+export interface ExplorationTaskPage {
+  readonly taskId: string;
+  readonly sequence: number;
+  readonly url: string;
+  readonly depth: number;
+  readonly httpStatus: number | null;
+  readonly title: string | null;
+  readonly duplicateOf: string | null;
+  readonly linksFound: number;
+  readonly transactions: number;
+  readonly durationMs: number;
+  readonly authRequired: boolean;
+  readonly error: string | null;
+  readonly observedAt: number;
+}
+
+/**
+ * Mirror of a durable lifecycle change.
+ *
+ * PostgreSQL's event log stays the history of record; this is the same fact,
+ * published for consumers that are not allowed to query the database: a
+ * dashboard, an analytics sink, a webhook fan-out. `type` and `status` are
+ * deliberately plain strings so a consumer never rejects a newer server.
+ */
+export interface TaskStreamEvent {
+  readonly taskId: string;
+  readonly workspaceId: string;
+  /** Assigned agent, or an empty string while the task is unassigned. */
+  readonly agentId: string;
+  readonly type: string;
+  readonly status: string;
+  readonly occurredAt: number;
+  readonly detail: Record<string, unknown> | null;
+}

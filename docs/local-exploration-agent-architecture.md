@@ -109,6 +109,17 @@ By delegating the browser execution plane to a lightweight, user-owned local age
 
 ## 4. Communication Protocol: Two-Tier Architecture
 
+> **Implementation note (current code).** The proposal below was revised while
+> building the agent. Task dispatch, reports, page results and lifecycle events
+> travel over Kafka (`luxray.agent.commands`, `luxray.agent.reports`,
+> `luxray.crawl.results`, `luxray.tasks.events`), and the outbound WebSocket at
+> `/v1/agent/socket` now carries only the hello handshake, heartbeats and
+> revocation notices. The API and the agent fail fast when no broker is
+> reachable (`StreamUnavailableError`) rather than falling back to the socket.
+> Postgres remains the authority: every report is re-validated against the leased
+> task row. Batched observation ingestion over HTTP/2 is still not implemented;
+> run artifacts stay on the machine that crawled.
+
 To eliminate Head-of-Line (HoL) blocking on large response bodies and ensure reliable heartbeats:
 - **Tier 1 (Signaling & Control)**: Low-latency JSON over persistent outbound WebSocket (`wss://api.luxray.dev/v1/agent/socket`).
   - Messages: Handshake, heartbeats (10s), task dispatch, pause/resume/cancel, checkpoints.

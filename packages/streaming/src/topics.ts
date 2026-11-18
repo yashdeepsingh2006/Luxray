@@ -1,0 +1,47 @@
+/**
+ * Topic names and partition keys.
+ *
+ * One topic per direction rather than one per agent: a topic per agent is
+ * unbounded topic creation on a broker that is supposed to be boring. Ordering
+ * is preserved per key instead, which is all the protocol needs:
+ *
+ * - commands are keyed by agent, so one agent's offers arrive in order;
+ * - reports are keyed by task, so one task's ack/progress/complete arrive in
+ *   order even when several agents report concurrently;
+ * - results are keyed by task, for the same reason.
+ */
+export const STREAM_TOPICS = {
+  /** Server to agent: offers, control frames, lease renewals, nacks. */
+  commands: 'luxray.agent.commands',
+  /** Agent to server: acks, progress, checkpoints, completion, failure. */
+  reports: 'luxray.agent.reports',
+  /** Server to subscribers: durable lifecycle events, mirrored for consumers. */
+  events: 'luxray.tasks.events',
+  /** Agent to server: page observations as they happen. */
+  results: 'luxray.crawl.results',
+} as const;
+
+export type StreamTopic = (typeof STREAM_TOPICS)[keyof typeof STREAM_TOPICS];
+
+/**
+ * Every stream topic, in the order a fresh broker should be given them.
+ *
+ * Consumers create topics explicitly before subscribing: subscribing to a topic
+ * that does not exist yet makes metadata refresh race topic creation, and a
+ * control plane must not fail to start on that transient.
+ */
+export const STREAM_TOPIC_LIST: readonly StreamTopic[] = [
+  STREAM_TOPICS.commands,
+  STREAM_TOPICS.reports,
+  STREAM_TOPICS.results,
+  STREAM_TOPICS.events,
+];
+
+/** Each agent is its own consumer group, so it sees only its own commands. */
+export function agentConsumerGroup(agentId: string): string {
+  return `luxray-agent-${agentId}`;
+}
+
+/** All API instances share a group: a report is applied exactly once. */
+export const API_REPORTS_GROUP = 'luxray-api-reports';
+export const API_RESULTS_GROUP = 'luxray-api-results';

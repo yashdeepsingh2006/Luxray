@@ -2,10 +2,12 @@ import { Injectable } from '@nestjs/common';
 import * as crypto from 'node:crypto';
 import type { PoolClient } from 'pg';
 import type {
+  CrawlPageResult,
   ExplorationTaskCheckpoint,
   ExplorationTaskEvent,
   ExplorationTaskEventType,
   ExplorationJobType,
+  ExplorationTaskPage,
   ExplorationTaskProgress,
   ExplorationTaskScope,
   ExplorationTaskStatus,
@@ -15,6 +17,7 @@ import { DatabaseService } from '../../../database/database.service';
 import type {
   ExplorationTaskCheckpointRow,
   ExplorationTaskEventRow,
+  ExplorationTaskPageRow,
   ExplorationTaskRow,
 } from '../../../database/migrations';
 import { ExplorationTaskEntity } from '../domain/exploration-task.entity';
@@ -104,6 +107,24 @@ function toCheckpoint(row: ExplorationTaskCheckpointRow): ExplorationTaskCheckpo
     label: row.label,
     state: row.state,
     createdAt: Number(row.created_at),
+  };
+}
+
+function toPage(row: ExplorationTaskPageRow): ExplorationTaskPage {
+  return {
+    taskId: row.task_id,
+    sequence: Number(row.sequence),
+    url: row.url,
+    depth: Number(row.depth),
+    httpStatus: row.http_status === null ? null : Number(row.http_status),
+    title: row.title,
+    duplicateOf: row.duplicate_of,
+    linksFound: Number(row.links_found),
+    transactions: Number(row.transactions),
+    durationMs: Number(row.duration_ms),
+    authRequired: row.auth_required,
+    error: row.error,
+    observedAt: Number(row.observed_at),
   };
 }
 
@@ -601,6 +622,71 @@ export class PostgresTaskRepository implements ExplorationTaskRepository {
       [workspaceId, taskId, limit],
     );
     return result.rows.map(toCheckpoint);
+  }
+
+  public async appendPages(
+    workspaceId: string,
+    taskId: string,
+    pages: readonly CrawlPageResult[],
+  ): Promise<number> {
+    if (pages.length === 0) return 0;
+
+    // One insert per page: results arrive one at a time from the crawl, and the
+    // EXISTS clause makes the task row itself the authority for both the task
+    // and the workspace. A record naming a real task with the wrong workspace
+    // therefore stores nothing instead of creating an inconsistent row.
+    let inserted = 0;
+    for (const page of pages) {
+      const result = await this.db.query(
+        `INSERT INTO exploration_task_pages
+           (task_id, workspace_id, sequence, url, depth, http_status, title, fingerprint,
+            duplicate_of, links_found, transactions, duration_ms, auth_required, error,
+            observed_at)
+         SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15
+          WHERE EXISTS (
+            SELECT 1 FROM exploration_tasks t
+             WHERE t.id = $1 AND t.workspace_id = $2
+          )
+         ON CONFLICT (task_id, url) DO NOTHING`,
+        [
+          taskId,
+          workspaceId,
+          page.sequence,
+          page.url,
+          page.depth,
+          page.httpStatus,
+          page.title,
+          page.fingerprint,
+          page.duplicateOf,
+          page.linksFound,
+          page.transactions,
+          page.durationMs,
+          page.authRequired,
+          page.error,
+          page.observedAt,
+        ],
+      );
+      inserted += result.rowCount ?? 0;
+    }
+    return inserted;
+  }
+
+  public async listPages(
+    workspaceId: string,
+    taskId: string,
+    limit: number,
+  ): Promise<readonly ExplorationTaskPage[]> {
+    const result = await this.db.query<ExplorationTaskPageRow>(
+      `SELECT task_id, workspace_id, sequence, url, depth, http_status, title, fingerprint,
+              duplicate_of, links_found, transactions, duration_ms, auth_required, error,
+              observed_at, received_at
+         FROM exploration_task_pages
+        WHERE workspace_id = $1 AND task_id = $2
+        ORDER BY sequence ASC
+        LIMIT $3`,
+      [workspaceId, taskId, limit],
+    );
+    return result.rows.map(toPage);
   }
 
   public async findExpiredLeases(

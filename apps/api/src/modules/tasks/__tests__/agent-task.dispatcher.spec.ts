@@ -1,10 +1,11 @@
-import { WebSocket } from 'ws';
 import type {
-  AgentConnectedMessage,
-  AgentProtocolMessage,
-  AgentTaskCancelMessage,
+  AgentTaskClientMessage,
   AgentTaskNackMessage,
   AgentTaskOfferMessage,
+  AgentTaskServerMessage,
+  CrawlPageResult,
+  StreamEnvelope,
+  TaskStreamEvent,
 } from '@luxray/shared';
 import { AgentsService } from '../../agents/services/agents.service';
 import { AgentCryptoService } from '../../agents/services/agent-crypto.service';
@@ -14,64 +15,107 @@ import { testConfig } from '../../../test-support/test-config';
 import { ExplorationTasksService } from '../services/exploration-tasks.service';
 import { InMemoryTaskRepository } from '../storage/in-memory-task.repository';
 import { AgentTaskDispatcher } from '../gateway/agent-task.dispatcher';
+import type { StreamHandlers, StreamTransport } from '../../streaming/stream-transport';
 
-const PATH = '/v1/agent/socket';
 const WS = 'ws_1';
 const USER = 'usr_1';
 
-interface TestClient {
-  readonly ws: WebSocket;
-  readonly connected: AgentConnectedMessage;
-  readonly messages: AgentProtocolMessage[];
-  close(): void;
-}
+/**
+ * In-memory stand-in for the Kafka bridge.
+ *
+ * It records what the dispatcher published and replays reports into the same
+ * handlers a broker would call, which is the whole seam: the dispatcher's
+ * behaviour must be identical whether the bytes crossed Kafka or memory.
+ */
+class FakeTransport implements StreamTransport {
+  public handlers: StreamHandlers | null = null;
+  public readonly commands: Array<{
+    agentId: string;
+    workspaceId: string;
+    message: AgentTaskServerMessage;
+  }> = [];
+  public readonly events: TaskStreamEvent[] = [];
 
-function waitFor<T>(
-  check: () => T | null | undefined | false,
-  timeoutMs = 3_000,
-): Promise<T> {
-  const startedAt = Date.now();
-  return new Promise<T>((resolve, reject) => {
-    const tick = (): void => {
-      const value = check();
-      if (value) {
-        resolve(value);
-        return;
-      }
-      if (Date.now() - startedAt > timeoutMs) {
-        reject(new Error('Timed out waiting for condition.'));
-        return;
-      }
-      setTimeout(tick, 5);
+  public async start(handlers: StreamHandlers): Promise<void> {
+    if (this.handlers) throw new Error('Already started.');
+    this.handlers = handlers;
+  }
+
+  public async publishCommand(
+    agentId: string,
+    workspaceId: string,
+    message: AgentTaskServerMessage,
+  ): Promise<void> {
+    this.commands.push({ agentId, workspaceId, message });
+  }
+
+  public async publishEvent(event: TaskStreamEvent): Promise<void> {
+    this.events.push(event);
+  }
+
+  /** Delivers one agent report to the control plane, as a consumer would. */
+  public async report(
+    agentId: string,
+    workspaceId: string,
+    payload: AgentTaskClientMessage,
+  ): Promise<void> {
+    if (!this.handlers) throw new Error('Transport was not started.');
+    const envelope: StreamEnvelope<AgentTaskClientMessage> = {
+      envelope: 1,
+      kind: 'report',
+      agentId,
+      workspaceId,
+      sentAt: Date.now(),
+      payload,
     };
-    tick();
-  });
-}
+    await this.handlers.onReport(envelope);
+  }
 
-async function waitForAsync<T>(
-  check: () => Promise<T | null | undefined | false>,
-  timeoutMs = 3_000,
-): Promise<T> {
-  const startedAt = Date.now();
-  for (;;) {
-    const value = await check();
-    if (value) return value;
-    if (Date.now() - startedAt > timeoutMs) {
-      throw new Error('Timed out waiting for condition.');
-    }
-    await new Promise((resolve) => setTimeout(resolve, 5));
+  /** Delivers one streamed page, as a consumer would. */
+  public async result(
+    agentId: string,
+    workspaceId: string,
+    payload: CrawlPageResult,
+  ): Promise<void> {
+    if (!this.handlers) throw new Error('Transport was not started.');
+    const envelope: StreamEnvelope<CrawlPageResult> = {
+      envelope: 1,
+      kind: 'result',
+      agentId,
+      workspaceId,
+      sentAt: Date.now(),
+      payload,
+    };
+    await this.handlers.onResult(envelope);
+  }
+
+  public offers(taskId: string): AgentTaskOfferMessage[] {
+    return this.commands
+      .map((entry) => entry.message)
+      .filter(
+        (message): message is AgentTaskOfferMessage =>
+          message.type === 'task.offer' && message.task.id === taskId,
+      );
+  }
+
+  public nacks(taskId: string): AgentTaskNackMessage[] {
+    return this.commands
+      .map((entry) => entry.message)
+      .filter(
+        (message): message is AgentTaskNackMessage =>
+          message.type === 'task.nack' && message.taskId === taskId,
+      );
   }
 }
 
-describe('AgentTaskDispatcher over the authenticated socket', () => {
+describe('AgentTaskDispatcher over the stream transport', () => {
   let taskRepository: InMemoryTaskRepository;
   let agentRepository: InMemoryAgentRepository;
   let tasks: ExplorationTasksService;
   let agents: AgentsService;
   let gateway: AgentsWebSocketServer;
+  let transport: FakeTransport;
   let dispatcher: AgentTaskDispatcher;
-  let port: number;
-  const clients: WebSocket[] = [];
 
   beforeAll(async () => {
     const config = testConfig({ taskLeaseTtlSeconds: 300 });
@@ -80,29 +124,18 @@ describe('AgentTaskDispatcher over the authenticated socket', () => {
     agents = new AgentsService(agentRepository, new AgentCryptoService(), config);
     tasks = new ExplorationTasksService(taskRepository, agentRepository, config);
     gateway = new AgentsWebSocketServer(agents, config);
-    dispatcher = new AgentTaskDispatcher(gateway, tasks);
+    transport = new FakeTransport();
+    dispatcher = new AgentTaskDispatcher(gateway, transport, tasks);
 
     gateway.onModuleInit();
-    dispatcher.onModuleInit();
-    port = await gateway.listen(0, '127.0.0.1', PATH);
+    await dispatcher.onModuleInit();
   });
 
   afterAll(() => {
-    for (const client of clients) {
-      try {
-        client.close();
-      } catch {
-        // Already closed.
-      }
-    }
     dispatcher.onModuleDestroy();
     gateway.onModuleDestroy();
     tasks.onModuleDestroy();
   });
-
-  function url(): string {
-    return `ws://127.0.0.1:${port}${PATH}`;
-  }
 
   async function register(name: string) {
     return agents.registerAgent(
@@ -111,272 +144,214 @@ describe('AgentTaskDispatcher over the authenticated socket', () => {
     );
   }
 
-  function connect(agentId: string, token: string): Promise<TestClient> {
-    const ws = new WebSocket(url());
-    const messages: AgentProtocolMessage[] = [];
-    clients.push(ws);
-
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('Handshake timed out.')), 3_000);
-
-      ws.on('open', () => {
-        ws.send(
-          JSON.stringify({
-            type: 'agent.hello',
-            version: '1.0',
-            agentId,
-            token,
-            agentVersion: '0.1.0',
-            platform: 'linux',
-            arch: 'x64',
-            timestamp: Date.now(),
-          }),
-        );
-      });
-
-      ws.on('message', (raw) => {
-        const message = JSON.parse(raw.toString()) as AgentProtocolMessage;
-        messages.push(message);
-        if (message.type === 'agent.connected') {
-          clearTimeout(timer);
-          resolve({
-            ws,
-            connected: message,
-            messages,
-            close: () => ws.close(),
-          });
-        }
-      });
-
-      ws.on('error', (err) => {
-        clearTimeout(timer);
-        reject(err);
-      });
-    });
-  }
-
-  function send(client: TestClient, message: object): void {
-    client.ws.send(JSON.stringify({ version: '1.0', timestamp: Date.now(), ...message }));
-  }
-
-  function offerFor(client: TestClient, taskId: string): AgentTaskOfferMessage | undefined {
-    return client.messages.find(
-      (message): message is AgentTaskOfferMessage =>
-        message.type === 'task.offer' && message.task.id === taskId,
-    );
-  }
-
   async function createAssigned(agentId: string) {
     const task = await tasks.createTask(WS, USER, { jobType: 'TEST' });
-    const assigned = await tasks.assignTask(WS, USER, task.id, agentId);
-    return assigned;
+    return tasks.assignTask(WS, USER, task.id, agentId);
   }
 
-  it('offers, acknowledges, reports progress, checkpoints, and completes', async () => {
+  function page(taskId: string, sequence: number): CrawlPageResult {
+    return {
+      taskId,
+      sequence,
+      url: `https://example.test/${sequence}`,
+      depth: 0,
+      httpStatus: 200,
+      title: `Page ${sequence}`,
+      fingerprint: `fp_${sequence}`,
+      duplicateOf: null,
+      linksFound: 2,
+      transactions: 0,
+      durationMs: 12,
+      observedAt: Date.now(),
+      error: null,
+      authRequired: false,
+    };
+  }
+
+  it('publishes an offer for the assigned agent instead of writing to a socket', async () => {
     const registration = await register('Dispatch Agent');
-    const client = await connect(registration.agent.id, registration.token);
-
     const assigned = await createAssigned(registration.agent.id);
-    const offer = await waitFor(() => offerFor(client, assigned.id));
 
-    expect(offer.leaseId).toBe(assigned.leaseId);
-    expect(offer.task.jobType).toBe('TEST');
-    expect(offer.attempt).toBe(1);
+    const offer = transport.offers(assigned.id)[0];
+    expect(offer).toBeDefined();
+    expect(offer?.leaseId).toBe(assigned.leaseId);
+    expect(offer?.agentId).toBe(registration.agent.id);
+    expect(transport.commands.at(-1)?.agentId).toBe(registration.agent.id);
+  });
 
-    send(client, {
+  it('applies ack, progress, checkpoint and completion reports in order', async () => {
+    const registration = await register('Sequential Agent');
+    const assigned = await createAssigned(registration.agent.id);
+    const leaseId = assigned.leaseId ?? '';
+    const agentId = registration.agent.id;
+
+    await transport.report(agentId, WS, {
       type: 'task.ack',
-      agentId: registration.agent.id,
+      version: '1.0',
+      agentId,
       taskId: assigned.id,
-      leaseId: offer.leaseId,
+      leaseId,
+      timestamp: Date.now(),
     });
 
-    const running = await waitForAsync(async () => {
-      const detail = await tasks.getTaskDetail(WS, assigned.id);
-      return detail.task.explorationStatus === 'RUNNING' ? detail.task : null;
-    });
-    expect(running.acknowledgedAt).not.toBeNull();
+    const running = await tasks.getTaskDetail(WS, assigned.id);
+    expect(running.task.explorationStatus).toBe('RUNNING');
 
-    send(client, {
+    await transport.report(agentId, WS, {
       type: 'task.progress',
-      agentId: registration.agent.id,
+      version: '1.0',
+      agentId,
       taskId: assigned.id,
-      leaseId: offer.leaseId,
+      leaseId,
       percent: 40,
       message: 'halfway',
+      timestamp: Date.now(),
     });
 
-    const progress = await waitForAsync(async () => {
-      const detail = await tasks.getTaskDetail(WS, assigned.id);
-      return detail.task.progress?.percent === 40 ? detail.task.progress : null;
-    });
-    expect(progress.message).toBe('halfway');
+    const progressed = await tasks.getTaskDetail(WS, assigned.id);
+    expect(progressed.task.progress?.percent).toBe(40);
 
-    send(client, {
+    // Progress renews the lease, so the agent is told the new expiry without
+    // having to ask for it.
+    const renewed = transport.commands
+      .map((entry) => entry.message)
+      .filter((message) => message.type === 'task.renewed' && message.taskId === assigned.id);
+    expect(renewed.length).toBeGreaterThan(0);
+
+    await transport.report(agentId, WS, {
       type: 'task.checkpoint',
-      agentId: registration.agent.id,
+      version: '1.0',
+      agentId,
       taskId: assigned.id,
-      leaseId: offer.leaseId,
+      leaseId,
       label: 'halfway',
-      state: { frontier: ['https://example.com/a'] },
+      state: { frontier: ['https://example.test/a'] },
+      timestamp: Date.now(),
     });
+    const checkpoints = await tasks.listTaskCheckpoints(WS, assigned.id);
+    expect(checkpoints[0]?.label).toBe('halfway');
 
-    const checkpoint = await waitForAsync(async () => {
-      const checkpoints = await tasks.listTaskCheckpoints(WS, assigned.id);
-      return checkpoints[0] ?? null;
-    });
-    expect(checkpoint.label).toBe('halfway');
-
-    send(client, {
+    await transport.report(agentId, WS, {
       type: 'task.complete',
-      agentId: registration.agent.id,
+      version: '1.0',
+      agentId,
       taskId: assigned.id,
-      leaseId: offer.leaseId,
+      leaseId,
       summary: { steps: 5 },
+      timestamp: Date.now(),
     });
 
-    const completed = await waitForAsync(async () => {
-      const detail = await tasks.getTaskDetail(WS, assigned.id);
-      return detail.task.explorationStatus === 'COMPLETED' ? detail.task : null;
-    });
-    expect(completed.leaseId).toBeNull();
-    expect(completed.processingStatus).toBe('NOT_STARTED');
-    client.close();
+    const completed = await tasks.getTaskDetail(WS, assigned.id);
+    expect(completed.task.explorationStatus).toBe('COMPLETED');
+    expect(completed.task.leaseId).toBeNull();
   });
 
-  it('accepts an immediate failure reported right after the acknowledgement', async () => {
-    const registration = await register('Sequential Agent');
-    const client = await connect(registration.agent.id, registration.token);
-    const assigned = await createAssigned(registration.agent.id);
-    const offer = await waitFor(() => offerFor(client, assigned.id));
-
-    // Back-to-back frames: the agent acknowledges and fails without waiting.
-    // The gateway must process them in order, or the failure races the
-    // acknowledgement and is rejected against a stale source status.
-    send(client, {
-      type: 'task.ack',
-      agentId: registration.agent.id,
-      taskId: assigned.id,
-      leaseId: offer.leaseId,
-    });
-    send(client, {
-      type: 'task.fail',
-      agentId: registration.agent.id,
-      taskId: assigned.id,
-      leaseId: offer.leaseId,
-      error: 'Job type EXPLORATION is not executable by this agent build.',
-    });
-
-    const failed = await waitForAsync(async () => {
-      const detail = await tasks.getTaskDetail(WS, assigned.id);
-      return detail.task.explorationStatus === 'FAILED' ? detail.task : null;
-    });
-
-    expect(failed.lastError).toContain('not executable');
-    expect(failed.leaseId).toBeNull();
-    expect(
-      client.messages.filter(
-        (message) => message.type === 'task.nack' && message.taskId === assigned.id,
-      ),
-    ).toHaveLength(0);
-    client.close();
-  });
-
-  it('replays an unacknowledged offer when the agent connects later', async () => {
-    const registration = await register('Offline Agent');
-    const assigned = await createAssigned(registration.agent.id);
-
-    const client = await connect(registration.agent.id, registration.token);
-    const offer = await waitFor(() => offerFor(client, assigned.id));
-    expect(offer.leaseId).toBe(assigned.leaseId);
-    client.close();
-  });
-
-  it('pushes cancel and then fences the stale lease on the next action', async () => {
+  it('nacks a report from a fenced lease without throwing, so Kafka can move on', async () => {
     const registration = await register('Cancel Agent');
-    const client = await connect(registration.agent.id, registration.token);
     const assigned = await createAssigned(registration.agent.id);
-    const offer = await waitFor(() => offerFor(client, assigned.id));
+    const leaseId = assigned.leaseId ?? '';
+    const agentId = registration.agent.id;
 
-    send(client, {
+    await transport.report(agentId, WS, {
       type: 'task.ack',
-      agentId: registration.agent.id,
+      version: '1.0',
+      agentId,
       taskId: assigned.id,
-      leaseId: offer.leaseId,
+      leaseId,
+      timestamp: Date.now(),
     });
-    await waitForAsync(async () => {
-      const detail = await tasks.getTaskDetail(WS, assigned.id);
-      return detail.task.explorationStatus === 'RUNNING';
-    });
-
     await tasks.cancelTask(WS, USER, assigned.id);
-    const cancel = await waitFor(() =>
-      client.messages.find(
-        (message): message is AgentTaskCancelMessage =>
-          message.type === 'task.cancel' && message.taskId === assigned.id,
-      ),
-    );
-    expect(cancel.leaseId).toBe(offer.leaseId);
 
-    send(client, {
-      type: 'task.progress',
+    const cancel = transport.commands
+      .map((entry) => entry.message)
+      .find((message) => message.type === 'task.cancel' && message.taskId === assigned.id);
+    expect(cancel?.type).toBe('task.cancel');
+
+    // A rejection that throws would leave the offset uncommitted and retry the
+    // same doomed record forever, blocking every report behind it.
+    await expect(
+      transport.report(agentId, WS, {
+        type: 'task.progress',
+        version: '1.0',
+        agentId,
+        taskId: assigned.id,
+        leaseId,
+        percent: 50,
+        timestamp: Date.now(),
+      }),
+    ).resolves.toBeUndefined();
+
+    const nack = transport.nacks(assigned.id)[0];
+    expect(nack?.code).toBe('LEASE_CONFLICT');
+    expect(nack?.retryable).toBe(false);
+  });
+
+  it('nacks a report for a task this agent does not own', async () => {
+    const registration = await register('Intruder Agent');
+    const owner = await register('Owner Agent');
+    const assigned = await createAssigned(owner.agent.id);
+
+    await transport.report(registration.agent.id, WS, {
+      type: 'task.ack',
+      version: '1.0',
       agentId: registration.agent.id,
       taskId: assigned.id,
-      leaseId: offer.leaseId,
-      percent: 50,
+      leaseId: assigned.leaseId ?? '',
+      timestamp: Date.now(),
     });
 
-    const nack = await waitFor(() => {
-      const found = client.messages.find(
-        (message): message is AgentTaskNackMessage =>
-          message.type === 'task.nack' && message.taskId === assigned.id,
-      );
-      return found;
-    });
-    expect(nack.code).toBe('LEASE_CONFLICT');
-    expect(nack.retryable).toBe(false);
-    client.close();
+    const nack = transport.nacks(assigned.id)[0];
+    expect(nack?.code).toBe('LEASE_CONFLICT');
+    const detail = await tasks.getTaskDetail(WS, assigned.id);
+    expect(detail.task.explorationStatus).toBe('INITIALIZING');
   });
 
-  it('rejects task messages from an unauthenticated socket', async () => {
-    const ws = new WebSocket(url());
-    clients.push(ws);
-    const closeCode = await new Promise<number>((resolve, reject) => {
-      ws.on('open', () => {
-        ws.send(
-          JSON.stringify({
-            type: 'task.ack',
-            version: '1.0',
-            agentId: 'agent_x',
-            taskId: 'task_x',
-            leaseId: 'lease_x',
-            timestamp: Date.now(),
-          }),
-        );
-      });
-      ws.on('close', (code) => resolve(code));
-      ws.on('error', reject);
-    });
-    expect(closeCode).toBe(4401);
+  it('stores streamed pages idempotently, as Kafka redelivery demands', async () => {
+    const registration = await register('Streaming Agent');
+    const assigned = await createAssigned(registration.agent.id);
+
+    await transport.result(registration.agent.id, WS, page(assigned.id, 1));
+    await transport.result(registration.agent.id, WS, page(assigned.id, 1));
+    await transport.result(registration.agent.id, WS, page(assigned.id, 2));
+
+    const pages = await tasks.listTaskPages(WS, assigned.id);
+    expect(pages.map((entry) => entry.sequence)).toEqual([1, 2]);
+    expect(pages[0]?.url).toBe('https://example.test/1');
   });
 
-  it('rejects a task message whose agentId does not match the authenticated socket', async () => {
-    const registration = await register('Identity Agent');
-    const other = await register('Other Agent');
-    const client = await connect(registration.agent.id, registration.token);
+  it('ignores a page record whose workspace does not own the task', async () => {
+    const registration = await register('Wrong Workspace Agent');
+    const assigned = await createAssigned(registration.agent.id);
 
-    send(client, {
-      type: 'task.ack',
-      agentId: other.agent.id,
-      taskId: 'task_forged',
-      leaseId: 'lease_forged',
+    await transport.result(registration.agent.id, 'ws_other', page(assigned.id, 1));
+
+    const pages = await tasks.listTaskPages(WS, assigned.id);
+    expect(pages).toHaveLength(0);
+  });
+
+  it('mirrors accepted lifecycle changes for stream consumers', async () => {
+    const registration = await register('Audit Agent');
+    const assigned = await createAssigned(registration.agent.id);
+
+    const mirrored = transport.events.filter((event) => event.taskId === assigned.id);
+    expect(mirrored.map((event) => event.type)).toEqual(['CREATED', 'ASSIGNED']);
+    expect(mirrored[1]?.status).toBe('INITIALIZING');
+    expect(mirrored[1]?.agentId).toBe(registration.agent.id);
+  });
+
+  it('replays an unacknowledged offer when the agent connects', async () => {
+    const registration = await register('Late Agent');
+    const assigned = await createAssigned(registration.agent.id);
+
+    // Simulate the offer having been lost on the stream: clear what was
+    // published, then let the connect hook replay from the durable lease.
+    transport.commands.length = 0;
+    await dispatcher.onAgentConnected({
+      id: registration.agent.id,
+      workspaceId: WS,
     });
 
-    const nack = await waitFor(() =>
-      client.messages.find(
-        (message): message is AgentTaskNackMessage => message.type === 'task.nack',
-      ),
-    );
-    expect(nack.code).toBe('UNAUTHENTICATED');
-    client.close();
+    const replay = transport.offers(assigned.id)[0];
+    expect(replay?.leaseId).toBe(assigned.leaseId);
   });
 });

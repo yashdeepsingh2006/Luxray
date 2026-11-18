@@ -223,13 +223,26 @@ network capture through the same CDP engine the capture worker uses. A task is
 `COMPLETED` only when the crawl finished; a failed run is `FAILED` with the
 error recorded on the event.
 
-**Agent execution channel.** Agents receive work over the authenticated
-WebSocket they already use for heartbeats (`/v1/agent/socket`), not by polling
-HTTP. The gateway owns transport and identity; every lease decision stays in the
-task service.
+**Agent execution channel.** Commands and reports travel over Kafka, not over the
+heartbeat socket. The WebSocket at `/v1/agent/socket` is now only identity:
+hello, heartbeat, revocation. The gateway owns transport and identity; every
+lease decision stays in the task service, which re-validates every report
+against the leased row before applying it.
 
-| Direction | Frame | Meaning |
-| --- | --- | --- |
+| Topic | Direction | Key | Contents |
+| --- | --- | --- | --- |
+| `luxray.agent.commands` | server → agent | `agentId` | Offers, cancels, pauses, renewals, nacks |
+| `luxray.agent.reports` | agent → server | `taskId` | Ack, progress, checkpoint, complete, fail |
+| `luxray.crawl.results` | agent → server | `taskId` | One record per observed page, while the crawl runs |
+| `luxray.tasks.events` | server → subscribers | `taskId` | Mirror of the durable lifecycle log |
+
+Every record is an envelope (`envelope: 1`, `kind`, `agentId`, `workspaceId`,
+`sentAt`, `payload`) so a consumer can reject a message delivered to the wrong
+topic instead of acting on it. The payload is the same frame the socket used to
+carry.
+
+| Frame | Meaning |
+| --- | --- |
 | agent → server | `task.ack` | Lease accepted; `INITIALIZING → RUNNING` |
 | agent → server | `task.progress` | Percent and message; also renews the lease |
 | agent → server | `task.checkpoint` | Durable recovery point (≤256 KB) |
@@ -240,15 +253,33 @@ task service.
 | server → agent | `task.cancel` / `task.pause` | Operator stopped the work; lease already cleared |
 | server → agent | `task.nack` | Rejected action; `retryable: false` means stop and do not retry |
 
-An offer is durable: assignment stores the lease with `acknowledged_at` null, and
-the gateway replays unacknowledged, unexpired offers when that agent reconnects.
-Acknowledged work is never re-offered, so a reconnect cannot start the same lease
-twice. Frames from one socket are processed in arrival order, which is what makes
-"acknowledge, then immediately report success or failure" deterministic rather
-than a race against its own acknowledgement. A fenced agent — stale lease,
-cancelled or paused task — receives `task.nack` with `LEASE_CONFLICT` and must
-stop; an agent that merely lost its connection keeps working until the lease
-expires, and the sweep decides whether to requeue or fail the task.
+An offer is durable twice over. Assignment stores the lease with
+`acknowledged_at` null, and the dispatcher re-offers unacknowledged, unexpired
+leases both when the agent reconnects and on demand; the agent's own consumer
+group (`luxray-agent-<agentId>`) also replays commands produced while it was
+offline. Acknowledged work is never re-offered, so a reconnect cannot start the
+same lease twice. Kafka is at-least-once, so the agent ignores a duplicate offer
+for a lease it already runs, and page results are keyed `(taskId, url)` so a
+redelivery cannot become a second row.
+
+A fenced agent — stale lease, cancelled or paused task — receives `task.nack`
+with `LEASE_CONFLICT` and must stop; an agent that merely lost its connection
+keeps working until the lease expires, and the sweep decides whether to requeue
+or fail the task. The Postgres lease remains the only thing that decides who may
+run, so two executions of one task are impossible even if both consume the same
+command.
+
+Kafka is required. With no broker on `KAFKA_BROKERS` (default
+`127.0.0.1:9092`), the API refuses to start with `StreamUnavailableError`, and
+`explore`/`start` exit with the broker error instead of falling back to the
+socket. A task frame that still arrives over the WebSocket is answered with
+`WRONG_TRANSPORT` and not applied.
+
+Missing topics are created before anything subscribes (3 partitions,
+replication factor 1 by default; `KAFKA_TOPIC_PARTITIONS` and
+`KAFKA_REPLICATION_FACTOR` override that). Existing topics are left alone,
+including their partition count, so a running cluster is never reshaped by a
+restart.
 
 ```bash
 # Create (idempotent), assign, report, and finish.
@@ -313,8 +344,9 @@ pnpm run build
 ### Exploring from the terminal
 
 The shortest path to a real crawl. `explore` creates an `EXPLORATION` task
-through the agent API, connects to the gateway, claims the lease it was just
-issued, and crawls. The API must be running; the dashboard is only a viewer.
+through the agent API, connects to Kafka for this agent's commands, claims the
+lease it was just issued, and crawls. The API, Postgres and the Kafka broker must
+be running; the dashboard is only a viewer.
 
 ```bash
 npx luxray-agent explore https://example.com
@@ -323,7 +355,7 @@ npx luxray-agent explore https://example.com
 | Flag | Default | Purpose |
 | --- | --- | --- |
 | `--max-pages <n>` | 25 | Pages to visit in this run (1-1000) |
-| `--max-depth <n>` | 2 | Link depth from the start URL (0-10) |
+| `--max-depth <n>` | 2 | Link depth from the start URL (1-10) |
 | `--allowed-domains <a,b>` | the start URL host | In-scope hostnames, replacing the default |
 | `--include-subdomains` | off | Treat subdomains of the allowed domains as in scope |
 | `--out <dir>` | `~/.luxray/runs` | Artifact root |
@@ -334,9 +366,12 @@ npx luxray-agent explore https://example.com
 | `--username <name>` | prompt | Site username or email |
 | `--password-stdin` | off | Read the site password from stdin |
 | `--auth-timeout-ms <ms>` | 30000 | How long the site gets to accept the form |
+| `--auth-header <h>` | none | One request header, e.g. `"Authorization: Bearer …"` |
+| `--auth-headers-json <json>` | none | Several headers as JSON, or `@path` to a JSON file |
+| `--auth-cookie <c>` | none | Cookies installed before the first request |
 | `--auth-state <file>` | none | Reuse a saved session instead of signing in |
 | `--save-auth-state <file>` | none | Write the session to a file after signing in |
-| `--no-auth` | off | Never ask for a site sign-in |
+| `--no-auth` | off | Skip the prompt and crawl public pages only |
 | `--name <name>` | derived from the URL | Task name shown in the dashboard |
 
 The crawl is deterministic: breadth-first over canonicalized links (fragment,
@@ -362,35 +397,56 @@ was, with its real duration and page count.
 
 #### Signing in to a site
 
-On a terminal, `explore` asks whether to sign in before it crawls:
+Before crawling, `explore` asks for the keys the site needs:
 
 ```
-Sign in to www.example.com before crawling? [y/N]: y
-Username or email: ada@example.com
-Site password:
+Authentication for www.example.com
+  Press Enter to crawl public pages only; pages behind a sign-in wall are skipped.
+  Credentials are held by this agent process and never reach the control plane.
+Auth header (Name: value, blank = anonymous):
+Auth cookie (name=value; ..., blank = none):
 ```
 
-The password is read with echo disabled. Pass `--login-url`, `--username` and
-`--password-stdin` (or set `LUXRAY_SITE_USERNAME` / `LUXRAY_SITE_PASSWORD`) to
-skip the prompts; `--no-auth`, or running without a TTY, means an anonymous
-crawl. If you decline, nothing is different from a normal public crawl.
+Both answers are read with echo disabled. Blank means an anonymous crawl: only
+pages that need no authentication are visited, and a page that answers with a
+sign-in wall is recorded with `authRequired: true` instead of being mistaken for
+the page the frontier asked for.
 
-Credentials never leave the machine: they are not sent to the API, not written
-to Postgres, and scrubbed from the artifacts. The task summary records only that
-the run was authenticated:
+Three kinds of auth are supported, and they are mutually exclusive, because the
+run record has to say which one the site actually accepted:
+
+1. **Auth keys** — `--auth-header "Authorization: Bearer …"`,
+   `--auth-headers-json '{"X-Api-Key":"…"}'` (or `@keys.json`), and
+   `--auth-cookie "session=…; csrftoken=…"`. The keys are installed on the task
+   context before the first navigation, so a protected start URL opens directly
+   instead of bouncing to the login form. They apply to every request the
+   context makes.
+2. **Form sign-in** — `--login-url`, `--username`, `--password-stdin` (or
+   `LUXRAY_SITE_USERNAME` / `LUXRAY_SITE_PASSWORD`).
+3. **Saved session** — `--auth-state <file>`.
+
+Non-interactive runs with no auth flags crawl anonymously; they never block
+waiting for input. `--no-auth` forces that even on a terminal.
+
+Keys and passwords never leave the machine: they are not sent to the API, not
+written to Postgres, and scrubbed from the artifacts. The task summary records
+only what was used:
 
 ```json
 "authentication": {
-  "strategy": "form",
-  "loginUrl": "https://www.example.com/login",
-  "finalUrl": "https://www.example.com/home",
-  "cookies": 2
+  "strategy": "headers",
+  "loginUrl": null,
+  "finalUrl": null,
+  "cookies": 0,
+  "headers": 1
 }
 ```
 
-The sign-in runs on its own page before the crawl page exists, so the credential
-`POST` is never attributed to a page or captured in `transactions.json`. If the
-form is not accepted within `--auth-timeout-ms`, the run fails immediately with
+`strategy` is one of `form`, `manual`, `headers`, `cookies`, or `session`.
+A form sign-in runs on its own page before the crawl page exists, so the
+credential `POST` is never attributed to a page or captured in
+`transactions.json`. If the form is not accepted within `--auth-timeout-ms`, the
+run fails immediately with
 `The sign-in form ... did not accept the credentials` instead of crawling the
 login wall; no artifacts are written.
 
@@ -414,8 +470,13 @@ expire on its lease.
 pnpm --filter @luxray/agent-cli build
 LUXRAY_AGENT_ID=... LUXRAY_AGENT_TOKEN=... LUXRAY_WORKSPACE_ID=... \
 LUXRAY_WS_URL=ws://127.0.0.1:4001/v1/agent/socket \
+KAFKA_BROKERS=127.0.0.1:9092 \
   node packages/agent-cli/dist/bin/luxray-agent.js start
 ```
+
+`KAFKA_BROKERS` (comma-separated, default `127.0.0.1:9092`) points the agent at
+the broker; the start-up banner prints the broker it will use. The socket is used
+only for the hello handshake, heartbeats and revocation notices.
 
 The agent connects, replays any pending offer, and executes `EXPLORATION` jobs
 with the server-issued lease as the only authority. Dashboard-assigned crawls run

@@ -5,6 +5,7 @@ import type {
   ExplorationOutcome,
   ExplorationRequest,
   ExplorationWorker,
+  PageObservation,
 } from '@luxray/exploration-worker';
 import { createExplorationRunner } from '../dist/execution/exploration-job.js';
 
@@ -28,7 +29,7 @@ function task(id: string): ExplorationTask {
     jobType: 'EXPLORATION',
     scope: { allowedDomains: ['site.invalid'], maxPages: 3, maxDepth: 1 },
     explorationStatus: 'RUNNING',
-    processingStatus: 'IN_PROGRESS',
+    processingStatus: 'NOT_STARTED',
     assignedAgentId: 'agent_1',
     leaseId: 'lease_1',
     leaseExpiresAt: NOW + 60_000,
@@ -124,7 +125,7 @@ describe('exploration runner sign-in binding', () => {
     await runner(execution(), task('task_stale'));
 
     assert.equal(requests.length, 2);
-    assert.equal(requests[0]?.auth?.credentials.username, 'ada');
+    assert.equal(requests[0]?.auth?.credentials?.username, 'ada');
     assert.equal(requests[0]?.auth?.loginUrl, 'https://site.invalid/login');
     assert.equal(requests[1]?.auth, undefined);
   });
@@ -170,7 +171,7 @@ describe('exploration runner sign-in binding', () => {
     setTimeout(() => settle('task_mine'), 10);
     await run;
 
-    assert.equal(requests[0]?.auth?.credentials.username, 'ada');
+    assert.equal(requests[0]?.auth?.credentials?.username, 'ada');
   });
 
   it('stays an anonymous crawl when no sign-in was collected', async () => {
@@ -181,5 +182,91 @@ describe('exploration runner sign-in binding', () => {
 
     assert.equal(requests[0]?.auth, undefined);
     assert.equal(requests[0]?.storageStatePath, undefined);
+  });
+
+  it('forwards auth keys and never invents a form sign-in', async () => {
+    const { worker, requests } = fakeWorker();
+    const runner = createExplorationRunner(worker, {
+      artifactRoot: 'C:/runs',
+      auth: {
+        headers: { Authorization: 'Bearer token-value' },
+        cookies: [{ name: 'session', value: 'cookie-value' }],
+      },
+    });
+
+    await runner(execution(), task('task_mine'));
+
+    assert.equal(requests[0]?.auth?.credentials, undefined);
+    assert.deepEqual(requests[0]?.auth, {
+      headers: { Authorization: 'Bearer token-value' },
+      cookies: [{ name: 'session', value: 'cookie-value' }],
+      loginUrl: undefined,
+      submitTimeoutMs: undefined,
+      manualAssist: undefined,
+    });
+  });
+
+  it('does not hand auth keys to a task the predicate rejects', async () => {
+    const { worker, requests } = fakeWorker();
+    const runner = createExplorationRunner(worker, {
+      artifactRoot: 'C:/runs',
+      auth: {
+        headers: { Authorization: 'Bearer token-value' },
+        appliesTo: (taskId) => taskId === 'task_mine',
+      },
+    });
+
+    await runner(execution(), task('task_stale'));
+
+    assert.equal(requests[0]?.auth, undefined);
+  });
+
+  it('maps each observation to the task stream record, including the wall flag', async () => {
+    const { worker } = fakeWorker();
+    const observed: Array<{ taskId: string; sequence: number; url: string; authRequired: boolean }> =
+      [];
+    const runner = createExplorationRunner(worker, {
+      artifactRoot: 'C:/runs',
+      onPage: (page) =>
+        observed.push({
+          taskId: page.taskId,
+          sequence: page.sequence,
+          url: page.url,
+          authRequired: page.authRequired,
+        }),
+    });
+
+    const original = worker.explore;
+    worker.explore = async (request: ExplorationRequest): Promise<ExplorationOutcome> => {
+      const page: PageObservation = {
+        url: 'https://site.invalid/private',
+        requestedUrl: 'https://site.invalid/private',
+        depth: 1,
+        httpStatus: 200,
+        title: 'Sign in',
+        fingerprint: 'sha256:abc',
+        duplicateOf: null,
+        linksFound: 2,
+        linksQueued: 0,
+        transactions: 3,
+        durationMs: 40,
+        observedAt: 5,
+        error: null,
+        authRequired: true,
+      };
+      request.onPage?.(page, 1);
+      return original(request);
+    };
+
+    await runner(execution(), task('task_mine'));
+
+    assert.deepEqual(observed, [
+      {
+        taskId: 'task_mine',
+        sequence: 1,
+        url: 'https://site.invalid/private',
+        authRequired: true,
+      },
+    ]);
   });
 });

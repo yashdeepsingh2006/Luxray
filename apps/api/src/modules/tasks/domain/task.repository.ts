@@ -1,7 +1,9 @@
 import type {
+  CrawlPageResult,
   ExplorationTaskCheckpoint,
   ExplorationTaskEvent,
   ExplorationTaskEventType,
+  ExplorationTaskPage,
   ExplorationTaskProgress,
   ExplorationTaskStatus,
   TaskProcessingStatus,
@@ -201,6 +203,27 @@ export interface ExplorationTaskRepository {
     taskId: string,
     limit: number,
   ): Promise<readonly ExplorationTaskCheckpoint[]>;
+
+  /**
+   * Stores page observations streamed by the agent.
+   *
+   * Idempotent on `(taskId, url)`: Kafka delivers at least once, and a
+   * redelivered page must not become a second row. The sequence is display
+   * order only, because a retried browser restarts numbering at one. Returns
+   * the number of new rows; zero means every page was already stored or the
+   * task is gone.
+   */
+  appendPages(
+    workspaceId: string,
+    taskId: string,
+    pages: readonly CrawlPageResult[],
+  ): Promise<number>;
+
+  listPages(
+    workspaceId: string,
+    taskId: string,
+    limit: number,
+  ): Promise<readonly ExplorationTaskPage[]>;
 
   /** Candidates whose lease has expired. Policy lives in the service. */
   findExpiredLeases(now: number, limit: number): Promise<readonly ExplorationTaskEntity[]>;

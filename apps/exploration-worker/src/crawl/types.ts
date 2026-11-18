@@ -52,6 +52,13 @@ export interface PageObservation {
   readonly durationMs: number;
   readonly observedAt: number;
   readonly error: string | null;
+  /**
+   * True when the response was a sign-in wall rather than the page's content.
+   *
+   * Anonymous crawls mark these instead of counting the login form as the
+   * visited page, so a dashboard can tell "not crawled" from "crawled empty".
+   */
+  readonly authRequired: boolean;
 }
 
 export interface ExplorationRunSummary {
@@ -76,12 +83,20 @@ export interface ExplorationRunSummary {
   readonly authentication?: AuthenticationSummary | null;
 }
 
-/** What the run record may say about a sign-in. */
+/**
+ * What the run record may say about authentication. Counts and URLs only:
+ * credential values are never part of a run record.
+ *
+ * `null` fields are meaningful: a headers/cookies run has no sign-in URL, and a
+ * restored session's cookie count is unknown without opening the context.
+ */
 export interface AuthenticationSummary {
-  readonly strategy: 'form' | 'manual';
-  readonly loginUrl: string;
-  readonly finalUrl: string;
-  readonly cookies: number;
+  readonly strategy: 'form' | 'manual' | 'headers' | 'cookies' | 'session';
+  readonly loginUrl: string | null;
+  readonly finalUrl: string | null;
+  readonly cookies: number | null;
+  /** Number of request headers supplied by the operator. */
+  readonly headers: number;
 }
 
 export interface ExplorationRun {

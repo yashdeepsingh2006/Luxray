@@ -11,6 +11,9 @@
       "path": "../shared"
     },
     {
+      "path": "../streaming/tsconfig.build.json"
+    },
+    {
       "path": "../../apps/exploration-worker/tsconfig.build.json"
     }
   ],

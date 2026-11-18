@@ -17,6 +17,9 @@ importers:
       '@luxray/shared':
         specifier: workspace:*
         version: link:../../packages/shared
+      '@luxray/streaming':
+        specifier: workspace:*
+        version: link:../../packages/streaming
       '@nestjs/common':
         specifier: ^11.0.1
         version: 11.2.9(class-transformer@0.5.1)(class-validator@0.15.1)(reflect-metadata@0.2.2)(rxjs@7.8.2)
@@ -210,6 +213,9 @@ importers:
       '@luxray/shared':
         specifier: workspace:*
         version: link:../shared
+      '@luxray/streaming':
+        specifier: workspace:*
+        version: link:../streaming
       ws:
         specifier: ^8.18.0
         version: 8.23.0
@@ -302,6 +308,22 @@ importers:
 
   packages/shared:
     devDependencies:
+      typescript:
+        specifier: ^5.7.3
+        version: 5.9.3
+
+  packages/streaming:
+    dependencies:
+      '@luxray/shared':
+        specifier: workspace:*
+        version: link:../shared
+      kafkajs:
+        specifier: ^2.2.4
+        version: 2.2.4
+    devDependencies:
+      '@types/node':
+        specifier: ^22.13.0
+        version: 22.20.5
       typescript:
         specifier: ^5.7.3
         version: 5.9.3
@@ -3139,6 +3161,10 @@ packages:
   jsx-ast-utils@3.3.5:
     resolution: {integrity: sha512-ZZow9HBI5O6EPgSJLUb8n2NKgmVWTwCvHGwFuJlMjvLFqlGG6pjirPhtdsseaLZjSibD8eegzmYpUZwoIlj2cQ==}
     engines: {node: '>=4.0'}
+
+  kafkajs@2.2.4:
+    resolution: {integrity: sha512-j/YeapB1vfPT2iOIUn/vxdyKEuhuY2PxMBvf5JWux6iSaukAccrMtXEY/Lb7OvavDhOWME589bpLrEdnVHjfjA==}
+    engines: {node: '>=14.0.0'}
 
   keyv@4.5.4:
     resolution: {integrity: sha512-oxVHkHR/EJf2CNXnWxRLW6mg7JyCCUcG0DtEGmL2ctUo1PNTin1PUil+r/+4r5MpVgC/fn1kjsx7mjSujKqIpw==}
@@ -7808,6 +7834,8 @@ snapshots:
       array.prototype.flat: 1.3.3
       object.assign: 4.1.7
       object.values: 1.2.1
+
+  kafkajs@2.2.4: {}
 
   keyv@4.5.4:
     dependencies:

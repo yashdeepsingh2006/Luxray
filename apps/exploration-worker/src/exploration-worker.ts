@@ -8,6 +8,7 @@ import {
   DEFAULT_EXPLORATION_LIMITS,
   type ExplorationLimits,
   type ExplorationRun,
+  type PageObservation,
 } from './crawl/types.js';
 import type { CrawlScope } from './crawl/url-policy.js';
 
@@ -34,6 +35,8 @@ export interface ExplorationRequest {
   readonly signal?: AbortSignal;
   readonly onProgress?: (percent: number, message: string) => void;
   readonly onCheckpoint?: (label: string, state: Record<string, unknown>) => void;
+  /** Streams each observation out while the crawl is still running. */
+  readonly onPage?: (page: PageObservation, sequence: number) => void;
   readonly logger?: CrawlLogger;
 }
 
@@ -75,6 +78,7 @@ export class ExplorationWorker {
       signal: request.signal,
       onProgress: request.onProgress,
       onCheckpoint: request.onCheckpoint,
+      onPage: request.onPage,
       logger: request.logger,
       auth: request.auth,
       storageStatePath: request.storageStatePath,
@@ -101,9 +105,9 @@ export class ExplorationWorker {
 
     const paths = await writeRunArtifacts(request.artifactDir, outcome, {
       includeSecrets: request.includeSecrets,
-      // A known password must never reach disk, even when the operator asked to
-      // keep credential headers.
-      secrets: request.auth ? [request.auth.credentials.password] : undefined,
+      // Known secrets never reach disk, even when the operator asked to keep
+      // credential headers: a password, a bearer token, a session cookie value.
+      secrets: request.auth ? authSecrets(request.auth) : undefined,
     });
 
     return {
@@ -142,6 +146,20 @@ function clampInt(value: number, min: number, max: number): number {
 /** Default artifact location used by the CLI when `--out` is not supplied. */
 export function defaultArtifactDir(homeDir: string, taskId: string): string {
   return join(homeDir, '.luxray', 'runs', taskId);
+}
+
+/**
+ * Every literal value that must be scrubbed from an artifact.
+ *
+ * The password is included even when form values are not captured, because a
+ * page can echo a failed login back into an error message.
+ */
+function authSecrets(auth: CrawlAuthOptions): readonly string[] {
+  const secrets: string[] = [];
+  if (auth.credentials) secrets.push(auth.credentials.password);
+  secrets.push(...Object.values(auth.headers ?? {}));
+  secrets.push(...(auth.cookies ?? []).map((cookie) => cookie.value));
+  return secrets;
 }
 
 export { ExplorationAbortedError } from './errors.js';

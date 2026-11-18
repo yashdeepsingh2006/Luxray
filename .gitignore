@@ -4,6 +4,7 @@ node_modules/
 
 # Build and Compilation outputs
 dist/
+dist-cjs/
 build/
 out/
 .next/
