@@ -44,6 +44,14 @@ export interface ExplorationOutcome {
   readonly run: ExplorationRun;
   readonly paths: ArtifactPaths;
   readonly transactionsCaptured: number;
+  /**
+   * Every transaction the run captured, for downstream intelligence.
+   *
+   * Kept on the outcome rather than only in `transactions.json` so the agent
+   * can build the OpenAPI specification without re-reading an artifact it did
+   * not write.
+   */
+  readonly transactions: readonly CapturedTransaction[];
 }
 
 const HARD_PAGE_CAP = 1_000;
@@ -117,6 +125,7 @@ export class ExplorationWorker {
       },
       paths,
       transactionsCaptured: outcome.transactions.length,
+      transactions: outcome.transactions,
     };
   }
 

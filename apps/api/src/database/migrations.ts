@@ -296,6 +296,75 @@ export const MIGRATIONS: readonly Migration[] = [
         ON exploration_task_reports (workspace_id, task_id, attempt DESC);
     `,
   },
+  {
+    id: '007_exploration_task_openapi_specs',
+    sql: `
+      -- One generated specification per attempt, written in the same
+      -- transaction as the COMPLETED transition. The documents are stored
+      -- separately by format so a download reads exactly the bytes the agent
+      -- produced and never re-serializes them.
+      --
+      -- Content is nullable: a document that exceeded the agent's transport
+      -- budget travels as metadata only, with the omission reason recorded.
+      -- Truncating a specification would produce a file that lies about the
+      -- API, which is worse than no file at all.
+      CREATE TABLE exploration_task_openapi_specs (
+        task_id             text    NOT NULL REFERENCES exploration_tasks(id) ON DELETE CASCADE,
+        attempt             integer NOT NULL,
+        workspace_id        text    NOT NULL,
+        agent_id            text    NOT NULL,
+        spec_version        text    NOT NULL,
+        endpoint_count      integer NOT NULL,
+        schema_count        integer NOT NULL,
+        relationship_count  integer NOT NULL,
+        source_transactions integer NOT NULL,
+        json_content        text,
+        yaml_content        text,
+        json_digest         text,
+        yaml_digest         text,
+        json_bytes          integer NOT NULL,
+        yaml_bytes          integer NOT NULL,
+        omission_reason     text,
+        omission_limit_bytes integer,
+        omission_bytes      integer,
+        generated_at        bigint  NOT NULL,
+        received_at         bigint  NOT NULL,
+        PRIMARY KEY (task_id, attempt),
+        CONSTRAINT exploration_task_openapi_attempt_chk CHECK (attempt >= 1),
+        CONSTRAINT exploration_task_openapi_version_chk CHECK (spec_version = '3.1.0'),
+        CONSTRAINT exploration_task_openapi_counts_chk CHECK (
+          endpoint_count >= 0 AND schema_count >= 0 AND
+          relationship_count >= 0 AND source_transactions >= 0
+        ),
+        CONSTRAINT exploration_task_openapi_sizes_chk CHECK (
+          json_bytes >= 0 AND yaml_bytes >= 0
+        ),
+        CONSTRAINT exploration_task_openapi_json_pair_chk CHECK (
+          (json_content IS NULL) = (json_digest IS NULL)
+        ),
+        CONSTRAINT exploration_task_openapi_yaml_pair_chk CHECK (
+          (yaml_content IS NULL) = (yaml_digest IS NULL)
+        ),
+        CONSTRAINT exploration_task_openapi_json_digest_chk CHECK (
+          json_digest IS NULL OR json_digest ~ '^sha256:[0-9a-f]{64}$'
+        ),
+        CONSTRAINT exploration_task_openapi_yaml_digest_chk CHECK (
+          yaml_digest IS NULL OR yaml_digest ~ '^sha256:[0-9a-f]{64}$'
+        ),
+        CONSTRAINT exploration_task_openapi_omission_chk CHECK (
+          (omission_reason IS NULL AND omission_limit_bytes IS NULL AND omission_bytes IS NULL)
+          OR (
+            omission_reason = 'too-large' AND
+            omission_limit_bytes > 0 AND
+            omission_bytes > omission_limit_bytes
+          )
+        )
+      );
+
+      CREATE INDEX exploration_task_openapi_specs_workspace_idx
+        ON exploration_task_openapi_specs (workspace_id, task_id, attempt DESC);
+    `,
+  },
 ];
 
 export interface AgentRow {
@@ -443,5 +512,28 @@ export interface ExplorationTaskReportRow {
   readonly report: ExplorationReport;
   readonly page_count: number;
   readonly page_digest: string;
+  readonly received_at: string | number;
+}
+
+export interface ExplorationTaskOpenApiRow {
+  readonly task_id: string;
+  readonly attempt: number;
+  readonly workspace_id: string;
+  readonly agent_id: string;
+  readonly spec_version: string;
+  readonly endpoint_count: number;
+  readonly schema_count: number;
+  readonly relationship_count: number;
+  readonly source_transactions: number;
+  readonly json_content: string | null;
+  readonly yaml_content: string | null;
+  readonly json_digest: string | null;
+  readonly yaml_digest: string | null;
+  readonly json_bytes: number;
+  readonly yaml_bytes: number;
+  readonly omission_reason: string | null;
+  readonly omission_limit_bytes: number | null;
+  readonly omission_bytes: number | null;
+  readonly generated_at: string | number;
   readonly received_at: string | number;
 }

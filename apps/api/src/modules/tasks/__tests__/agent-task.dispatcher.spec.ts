@@ -449,6 +449,70 @@ describe('AgentTaskDispatcher over the stream transport', () => {
     expect(transport.nacks(assigned.id)).toHaveLength(0);
   });
 
+  it('stores generated OpenAPI documents alongside the report', async () => {
+    const registration = await register('Spec Agent');
+    const assigned = await createAssigned(registration.agent.id);
+    const agentId = registration.agent.id;
+    const leaseId = assigned.leaseId ?? '';
+    const dispatched = await tasks.getTaskDetail(WS, assigned.id);
+    await tasks.acknowledgeTask(WS, agentId, assigned.id, leaseId);
+
+    const pages = [page(assigned.id, 1)];
+    for (const entry of pages) await transport.result(agentId, WS, entry);
+
+    const json = '{"openapi":"3.1.0","paths":{"/v1/users":{"get":{}}}}';
+    const yaml = 'openapi: 3.1.0\npaths:\n  /v1/users:\n    get: {}\n';
+    const openApi = {
+      version: 1 as const,
+      taskId: assigned.id,
+      attempt: dispatched.task.attempts,
+      summary: {
+        version: '3.1.0' as const,
+        endpointCount: 1,
+        schemaCount: 0,
+        relationshipCount: 0,
+        sourceTransactions: 1,
+        generatedAt: 1_700_000_000_000,
+        jsonBytes: Buffer.byteLength(json, 'utf8'),
+        yamlBytes: Buffer.byteLength(yaml, 'utf8'),
+        omission: null,
+      },
+      json: {
+        format: 'json' as const,
+        contentType: 'application/json' as const,
+        byteLength: Buffer.byteLength(json, 'utf8'),
+        content: json,
+      },
+      yaml: {
+        format: 'yaml' as const,
+        contentType: 'application/yaml' as const,
+        byteLength: Buffer.byteLength(yaml, 'utf8'),
+        content: yaml,
+      },
+    };
+
+    await transport.report(agentId, WS, {
+      type: 'task.complete',
+      version: '1.0',
+      agentId,
+      taskId: assigned.id,
+      leaseId,
+      summary: { pagesVisited: 1 },
+      report: reportFor(dispatched.task, pages),
+      openApi,
+      timestamp: Date.now(),
+    });
+
+    expect(transport.nacks(assigned.id)).toHaveLength(0);
+    const detail = await tasks.getTaskDetail(WS, assigned.id);
+    expect(detail.task.explorationStatus).toBe('COMPLETED');
+
+    const metadata = await tasks.getTaskOpenApi(WS, assigned.id);
+    expect(metadata?.summary.endpointCount).toBe(1);
+    const document = await tasks.getTaskOpenApiDocument(WS, assigned.id, 'json');
+    expect(document.content).toBe(json);
+  });
+
   it('treats a redelivered completion as a no-op when the report matches', async () => {
     const registration = await register('Replay Report Agent');
     const assigned = await createAssigned(registration.agent.id);

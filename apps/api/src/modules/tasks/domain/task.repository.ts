@@ -1,5 +1,7 @@
 import type {
   CrawlPageResult,
+  ExplorationOpenApiDocument,
+  ExplorationOpenApiSummary,
   ExplorationReport,
   ExplorationTaskCheckpoint,
   ExplorationTaskEvent,
@@ -80,6 +82,56 @@ export class TaskReportConflictError extends Error {
   }
 }
 
+/**
+ * One serialized document as it will be stored.
+ *
+ * The digest is computed by the service from the exact content, so a replay is
+ * compared without re-serializing the specification.
+ */
+export interface TransitionOpenApiDocumentInput {
+  readonly content: string;
+  readonly digest: string;
+  readonly byteLength: number;
+}
+
+/**
+ * Generated specification applied together with the COMPLETED transition.
+ *
+ * `json` and `yaml` are both null only when the documents were omitted because
+ * they exceeded the transport budget; the summary then carries the reason.
+ */
+export interface TransitionOpenApiInput {
+  readonly attempt: number;
+  readonly agentId: string;
+  readonly summary: ExplorationOpenApiSummary;
+  readonly json: TransitionOpenApiDocumentInput | null;
+  readonly yaml: TransitionOpenApiDocumentInput | null;
+  readonly receivedAt: number;
+}
+
+/** A stored specification, including the bytes a download would return. */
+export interface StoredTaskOpenApi {
+  readonly taskId: string;
+  readonly attempt: number;
+  readonly agentId: string;
+  readonly receivedAt: number;
+  readonly summary: ExplorationOpenApiSummary;
+  readonly json: ExplorationOpenApiDocument | null;
+  readonly yaml: ExplorationOpenApiDocument | null;
+}
+
+/**
+ * Raised inside a transition transaction when a specification for the same
+ * attempt is already stored with different content. Like the report conflict,
+ * it aborts the whole transaction.
+ */
+export class TaskOpenApiConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'TaskOpenApiConflictError';
+  }
+}
+
 export interface TaskTransitionInput {
   readonly to: ExplorationTaskStatus;
   readonly from: readonly ExplorationTaskStatus[];
@@ -91,6 +143,8 @@ export interface TaskTransitionInput {
   readonly event: NewTaskEvent;
   /** Written in the same transaction, after the guarded UPDATE succeeds. */
   readonly report?: TransitionReportInput;
+  /** Written in the same transaction as the report. */
+  readonly openApi?: TransitionOpenApiInput;
 }
 
 export interface ProcessingTransitionInput {
@@ -281,6 +335,16 @@ export interface ExplorationTaskRepository {
     taskId: string,
     attempt?: number,
   ): Promise<ExplorationTaskReport | null>;
+
+  /**
+   * The generated specification stored for one attempt, or the latest one.
+   * Null when the crawl observed no API traffic.
+   */
+  findOpenApi(
+    workspaceId: string,
+    taskId: string,
+    attempt?: number,
+  ): Promise<StoredTaskOpenApi | null>;
 
   /** Candidates whose lease has expired. Policy lives in the service. */
   findExpiredLeases(now: number, limit: number): Promise<readonly ExplorationTaskEntity[]>;

@@ -10,6 +10,7 @@ import type {
   AgentTaskProgressMessage,
   AgentTaskRenewMessage,
   AgentTaskRenewedMessage,
+  ExplorationOpenApiSpec,
   ExplorationReport,
   ExplorationTask,
 } from '@luxray/shared';
@@ -40,6 +41,11 @@ export interface JobExecutionContext {
 export interface ExplorationJobResult {
   readonly summary: Record<string, unknown>;
   readonly report: ExplorationReport;
+  /**
+   * Specifications generated from captured traffic, omitted when the crawl saw
+   * no API traffic or the documents exceeded the transport budget.
+   */
+  readonly openApi?: ExplorationOpenApiSpec;
 }
 
 /**
@@ -430,7 +436,7 @@ export class TaskExecutor {
         }
 
         const startedAt = this.now();
-        const { summary, report } = await this.explorationRunner(
+        const { summary, report, openApi } = await this.explorationRunner(
           this.jobContext(job),
           job.offer.task,
         );
@@ -444,6 +450,7 @@ export class TaskExecutor {
             ...summary,
           },
           report,
+          openApi,
         );
         this.logger.info(
           `Exploration task ${job.taskId} completed in ${this.now() - startedAt}ms.`,
@@ -475,6 +482,7 @@ export class TaskExecutor {
     job: ActiveJob,
     summary: Record<string, unknown>,
     report?: ExplorationReport,
+    openApi?: ExplorationOpenApiSpec,
   ): void {
     const message: AgentTaskCompleteMessage = {
       ...this.base(),
@@ -483,6 +491,7 @@ export class TaskExecutor {
       leaseId: job.leaseId,
       summary,
       ...(report ? { report } : {}),
+      ...(openApi ? { openApi } : {}),
     };
     if (!this.send(message)) {
       // Silently claiming success while the report never left the process is

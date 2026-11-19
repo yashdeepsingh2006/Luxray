@@ -13,6 +13,18 @@
       "path": "../streaming/tsconfig.build.json"
     },
     {
+      "path": "../normalization/tsconfig.build.json"
+    },
+    {
+      "path": "../schema-inference/tsconfig.build.json"
+    },
+    {
+      "path": "../relationship-discovery/tsconfig.build.json"
+    },
+    {
+      "path": "../openapi-generator/tsconfig.build.json"
+    },
+    {
       "path": "../../apps/exploration-worker/tsconfig.build.json"
     }
   ],

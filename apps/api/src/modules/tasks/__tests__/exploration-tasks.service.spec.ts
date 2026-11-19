@@ -1427,5 +1427,309 @@ describe('ExplorationTasksService agent execution channel', () => {
       ).rejects.toBeInstanceOf(BadRequestException);
     });
   });
+
+  /* -------------------------------------------------------------------- */
+  /* Generated OpenAPI specifications                                      */
+  /* -------------------------------------------------------------------- */
+
+  describe('OpenAPI specifications', () => {
+    const JSON_CONTENT = '{"openapi":"3.1.0","paths":{"/v1/health":{"get":{}}}}';
+    const YAML_CONTENT = 'openapi: 3.1.0\npaths:\n  /v1/health:\n    get: {}\n';
+
+    function document(format: 'json' | 'yaml', content: string) {
+      return {
+        format,
+        contentType: format === 'json' ? 'application/json' : 'application/yaml',
+        byteLength: Buffer.byteLength(content, 'utf8'),
+        content,
+      };
+    }
+
+    function openApiSpec(
+      task: { id: string; attempts: number },
+      options: {
+        readonly jsonContent?: string;
+        readonly yamlContent?: string;
+        readonly omission?: {
+          readonly reason: 'too-large';
+          readonly limitBytes: number;
+          readonly byteLength: number;
+        };
+      } = {},
+    ) {
+      const jsonContent = options.jsonContent ?? JSON_CONTENT;
+      const yamlContent = options.yamlContent ?? YAML_CONTENT;
+      const json = document('json', jsonContent);
+      const yaml = document('yaml', yamlContent);
+
+      return {
+        version: 1,
+        taskId: task.id,
+        attempt: task.attempts,
+        summary: {
+          version: '3.1.0',
+          endpointCount: 1,
+          schemaCount: 0,
+          relationshipCount: 0,
+          sourceTransactions: 1,
+          generatedAt: 1_700_000_000_000,
+          jsonBytes: json.byteLength,
+          yamlBytes: yaml.byteLength,
+          omission: options.omission ?? null,
+        },
+        json: options.omission ? null : json,
+        yaml: options.omission ? null : yaml,
+      };
+    }
+
+    function crawlReport(task: { id: string; startUrl: string; attempts: number }) {
+      return {
+        version: 1,
+        taskId: task.id,
+        attempt: task.attempts,
+        outcome: 'completed' as const,
+        startUrl: task.startUrl,
+        startedAt: 1_000,
+        finishedAt: 2_000,
+        durationMs: 1_000,
+        truncatedByLimit: false,
+        limits: {
+          maxPages: 25,
+          maxDepth: 2,
+          pageTimeoutMs: 20_000,
+          settleTimeoutMs: 3_000,
+          maxDurationMs: 480_000,
+          checkpointEveryPages: 5,
+        },
+        totals: {
+          pagesVisited: 1,
+          pagesFailed: 0,
+          duplicatePages: 0,
+          authRequiredPages: 0,
+          transactionsCaptured: 1,
+          linksDiscovered: 0,
+          frontierRemaining: 0,
+        },
+        authentication: null,
+        pageCount: 1,
+        pageDigest: `sha256:${'a'.repeat(64)}`,
+        artifactDir: '/var/lib/luxray/artifacts/task',
+      };
+    }
+
+    async function running() {
+      const { service, agents } = build();
+      const { agent, assigned } = await assignFresh(service, agents);
+      await service.acknowledgeTask(WS, agent.id, assigned.id, assigned.leaseId!);
+      return { service, agent, assigned };
+    }
+
+    it('stores the documents in the same transition that completes the task', async () => {
+      const { service, agent, assigned } = await running();
+      const report = crawlReport(assigned);
+      const spec = openApiSpec(assigned);
+
+      const completed = await service.reportAgentStatus(
+        WS,
+        agent.id,
+        assigned.id,
+        assigned.leaseId!,
+        'COMPLETED',
+        undefined,
+        { pagesVisited: 1 },
+        report,
+        spec,
+      );
+
+      expect(completed.explorationStatus).toBe('COMPLETED');
+
+      const metadata = await service.getTaskOpenApi(WS, assigned.id);
+      expect(metadata).toMatchObject({
+        taskId: assigned.id,
+        attempt: 1,
+        agentId: agent.id,
+        summary: { endpointCount: 1, omission: null },
+      });
+      // Metadata only: the documents do not ride along with the listing.
+      expect(metadata).not.toHaveProperty('json');
+      expect(metadata).not.toHaveProperty('yaml');
+
+      const json = await service.getTaskOpenApiDocument(WS, assigned.id, 'json');
+      expect(json).toEqual(document('json', JSON_CONTENT));
+      const yaml = await service.getTaskOpenApiDocument(WS, assigned.id, 'yaml');
+      expect(yaml).toEqual(document('yaml', YAML_CONTENT));
+    });
+
+    it('returns null metadata when the crawl observed no API traffic', async () => {
+      const { service, agent, assigned } = await running();
+
+      await service.reportAgentStatus(
+        WS,
+        agent.id,
+        assigned.id,
+        assigned.leaseId!,
+        'COMPLETED',
+        undefined,
+        undefined,
+        crawlReport(assigned),
+      );
+
+      expect(await service.getTaskOpenApi(WS, assigned.id)).toBeNull();
+      await expect(
+        service.getTaskOpenApiDocument(WS, assigned.id, 'json'),
+      ).rejects.toBeInstanceOf(NotFoundException);
+    });
+
+    it('requires the crawl report of the same attempt', async () => {
+      const { service, agent, assigned } = await running();
+
+      await expect(
+        service.reportAgentStatus(
+          WS,
+          agent.id,
+          assigned.id,
+          assigned.leaseId!,
+          'COMPLETED',
+          undefined,
+          undefined,
+          undefined,
+          openApiSpec(assigned),
+        ),
+      ).rejects.toBeInstanceOf(BadRequestException);
+
+      expect(await service.getTaskOpenApi(WS, assigned.id)).toBeNull();
+    });
+
+    it('rejects a spec whose byte count does not match its content', async () => {
+      const { service, agent, assigned } = await running();
+      const spec = openApiSpec(assigned);
+      const mismatched = {
+        ...spec,
+        summary: { ...spec.summary, jsonBytes: spec.summary.jsonBytes + 1 },
+      };
+
+      await expect(
+        service.reportAgentStatus(
+          WS,
+          agent.id,
+          assigned.id,
+          assigned.leaseId!,
+          'COMPLETED',
+          undefined,
+          undefined,
+          crawlReport(assigned),
+          mismatched,
+        ),
+      ).rejects.toBeInstanceOf(BadRequestException);
+    });
+
+    it('rejects JSON content that is not an OpenAPI 3.1.0 document', async () => {
+      const { service, agent, assigned } = await running();
+
+      await expect(
+        service.reportAgentStatus(
+          WS,
+          agent.id,
+          assigned.id,
+          assigned.leaseId!,
+          'COMPLETED',
+          undefined,
+          undefined,
+          crawlReport(assigned),
+          openApiSpec(assigned, {
+            jsonContent: '{"openapi":"3.0.3","paths":{}}',
+          }),
+        ),
+      ).rejects.toBeInstanceOf(BadRequestException);
+    });
+
+    it('is idempotent for a redelivery and refuses different content', async () => {
+      const { service, agent, assigned } = await running();
+      const report = crawlReport(assigned);
+      const spec = openApiSpec(assigned);
+
+      const complete = (value: unknown) =>
+        service.reportAgentStatus(
+          WS,
+          agent.id,
+          assigned.id,
+          assigned.leaseId!,
+          'COMPLETED',
+          undefined,
+          undefined,
+          report,
+          value,
+        );
+
+      await complete(spec);
+      const first = await service.getTaskOpenApi(WS, assigned.id);
+      await complete(spec);
+      const replayed = await service.getTaskOpenApi(WS, assigned.id);
+      expect(replayed?.receivedAt).toBe(first?.receivedAt);
+
+      await expect(
+        complete(
+          openApiSpec(assigned, {
+            jsonContent: '{"openapi":"3.1.0","paths":{"/v2":{"get":{}}}}',
+          }),
+        ),
+      ).rejects.toBeInstanceOf(ConflictException);
+
+      const stored = await service.getTaskOpenApiDocument(WS, assigned.id, 'json');
+      expect(stored.content).toBe(JSON_CONTENT);
+    });
+
+    it('records an oversized spec as metadata and refuses a partial download', async () => {
+      const { service, agent, assigned } = await running();
+      const spec = openApiSpec(assigned);
+      const byteLength = spec.summary.jsonBytes + spec.summary.yamlBytes;
+
+      await service.reportAgentStatus(
+        WS,
+        agent.id,
+        assigned.id,
+        assigned.leaseId!,
+        'COMPLETED',
+        undefined,
+        undefined,
+        crawlReport(assigned),
+        openApiSpec(assigned, {
+          omission: { reason: 'too-large', limitBytes: 1, byteLength },
+        }),
+      );
+
+      const metadata = await service.getTaskOpenApi(WS, assigned.id);
+      expect(metadata?.summary.omission).toEqual({
+        reason: 'too-large',
+        limitBytes: 1,
+        byteLength,
+      });
+
+      // The generation happened; only the bytes are absent. That is a conflict,
+      // not a 404, and the message says where the files are.
+      const failure = service.getTaskOpenApiDocument(WS, assigned.id, 'json');
+      await expect(failure).rejects.toBeInstanceOf(ConflictException);
+      await expect(failure).rejects.toThrow(/transport budget/);
+    });
+
+    it('is not readable from another workspace', async () => {
+      const { service, agent, assigned } = await running();
+      await service.reportAgentStatus(
+        WS,
+        agent.id,
+        assigned.id,
+        assigned.leaseId!,
+        'COMPLETED',
+        undefined,
+        undefined,
+        crawlReport(assigned),
+        openApiSpec(assigned),
+      );
+
+      await expect(service.getTaskOpenApi(OTHER_WS, assigned.id)).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
+    });
+  });
 });
 

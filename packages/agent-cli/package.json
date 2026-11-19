@@ -16,6 +16,10 @@
   },
   "dependencies": {
     "@luxray/exploration-worker": "workspace:*",
+    "@luxray/normalization": "workspace:*",
+    "@luxray/openapi-generator": "workspace:*",
+    "@luxray/relationship-discovery": "workspace:*",
+    "@luxray/schema-inference": "workspace:*",
     "@luxray/shared": "workspace:*",
     "@luxray/streaming": "workspace:*",
     "ws": "^8.18.0"

@@ -1,6 +1,7 @@
 import * as crypto from 'node:crypto';
 import type {
   CrawlPageResult,
+  ExplorationOpenApiDocument,
   ExplorationTaskCheckpoint,
   ExplorationTaskEvent,
   ExplorationTaskEventType,
@@ -17,12 +18,18 @@ import type {
   ExplorationTaskRepository,
   NewTaskEvent,
   ProcessingTransitionInput,
+  StoredTaskOpenApi,
   TaskListQuery,
   TaskPage,
   TaskTransitionInput,
+  TransitionOpenApiDocumentInput,
+  TransitionOpenApiInput,
   TransitionReportInput,
 } from '../domain/task.repository';
-import { TaskReportConflictError } from '../domain/task.repository';
+import {
+  TaskOpenApiConflictError,
+  TaskReportConflictError,
+} from '../domain/task.repository';
 
 import {
   ACTIVE_EXPLORATION_STATUSES,
@@ -44,6 +51,7 @@ export class InMemoryTaskRepository implements ExplorationTaskRepository {
   private readonly checkpoints = new Map<string, ExplorationTaskCheckpoint[]>();
   private readonly pages = new Map<string, StoredPage[]>();
   private readonly reports = new Map<string, ExplorationTaskReport>();
+  private readonly openApiSpecs = new Map<string, StoredTaskOpenApi>();
 
   public async create(
     input: CreateTaskInput,
@@ -134,6 +142,10 @@ export class InMemoryTaskRepository implements ExplorationTaskRepository {
     // is mutated, so the caller can still answer with a conflict.
     if (input.report) {
       this.insertReport(task, input.report);
+    }
+
+    if (input.openApi) {
+      this.insertOpenApi(task, input.openApi);
     }
 
     task.explorationStatus = input.to;
@@ -391,6 +403,26 @@ export class InMemoryTaskRepository implements ExplorationTaskRepository {
     return latest;
   }
 
+  public async findOpenApi(
+    workspaceId: string,
+    taskId: string,
+    attempt?: number,
+  ): Promise<StoredTaskOpenApi | null> {
+    const task = this.tasks.get(taskId);
+    if (!task || task.workspaceId !== workspaceId) return null;
+
+    if (attempt !== undefined) {
+      return this.openApiSpecs.get(this.reportKey(taskId, attempt)) ?? null;
+    }
+
+    let latest: StoredTaskOpenApi | null = null;
+    for (const spec of this.openApiSpecs.values()) {
+      if (spec.taskId !== taskId) continue;
+      if (latest === null || spec.attempt > latest.attempt) latest = spec;
+    }
+    return latest;
+  }
+
   public async clear(): Promise<void> {
     this.tasks.clear();
     this.idempotency.clear();
@@ -398,6 +430,7 @@ export class InMemoryTaskRepository implements ExplorationTaskRepository {
     this.checkpoints.clear();
     this.pages.clear();
     this.reports.clear();
+    this.openApiSpecs.clear();
   }
 
   private reportKey(taskId: string, attempt: number): string {
@@ -427,6 +460,29 @@ export class InMemoryTaskRepository implements ExplorationTaskRepository {
       pageCount: report.pageCount,
       pageDigest: report.pageDigest,
       report: report.report,
+    });
+  }
+
+  private insertOpenApi(task: ExplorationTaskEntity, spec: TransitionOpenApiInput): void {
+    const key = this.reportKey(task.id, spec.attempt);
+    const existing = this.openApiSpecs.get(key);
+    if (existing) {
+      if (!sameOpenApi(existing, spec)) {
+        throw new TaskOpenApiConflictError(
+          `A different OpenAPI specification is already stored for attempt ${spec.attempt}.`,
+        );
+      }
+      return;
+    }
+
+    this.openApiSpecs.set(key, {
+      taskId: task.id,
+      attempt: spec.attempt,
+      agentId: spec.agentId,
+      receivedAt: spec.receivedAt,
+      summary: spec.summary,
+      json: spec.json === null ? null : toDocument('json', 'application/json', spec.json),
+      yaml: spec.yaml === null ? null : toDocument('yaml', 'application/yaml', spec.yaml),
     });
   }
 
@@ -478,6 +534,46 @@ export class InMemoryTaskRepository implements ExplorationTaskRepository {
  * does, but never leaves the repository.
  */
 type StoredPage = ExplorationTaskPage & { readonly fingerprint: string };
+
+function toDocument(
+  format: ExplorationOpenApiDocument['format'],
+  contentType: ExplorationOpenApiDocument['contentType'],
+  document: TransitionOpenApiDocumentInput,
+): ExplorationOpenApiDocument {
+  return {
+    format,
+    contentType,
+    byteLength: document.byteLength,
+    content: document.content,
+  };
+}
+
+/**
+ * Replay identity, mirroring the SQL adapter. Timestamps are bookkeeping and
+ * are not compared; the serialized bytes and the counts are the identity.
+ */
+function sameOpenApi(stored: StoredTaskOpenApi, incoming: TransitionOpenApiInput): boolean {
+  const omission = incoming.summary.omission;
+  const omissionMatches =
+    omission === null
+      ? stored.summary.omission === null
+      : stored.summary.omission !== null &&
+        stored.summary.omission.reason === omission.reason &&
+        stored.summary.omission.limitBytes === omission.limitBytes &&
+        stored.summary.omission.byteLength === omission.byteLength;
+
+  return (
+    stored.summary.endpointCount === incoming.summary.endpointCount &&
+    stored.summary.schemaCount === incoming.summary.schemaCount &&
+    stored.summary.relationshipCount === incoming.summary.relationshipCount &&
+    stored.summary.sourceTransactions === incoming.summary.sourceTransactions &&
+    stored.summary.jsonBytes === incoming.summary.jsonBytes &&
+    stored.summary.yamlBytes === incoming.summary.yamlBytes &&
+    (stored.json?.content ?? null) === (incoming.json?.content ?? null) &&
+    (stored.yaml?.content ?? null) === (incoming.yaml?.content ?? null) &&
+    omissionMatches
+  );
+}
 
 /**
  * Compares the observable fields of a stored page with an incoming one.

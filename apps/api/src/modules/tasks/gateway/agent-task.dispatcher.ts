@@ -188,6 +188,7 @@ export class AgentTaskDispatcher implements AgentLifecycleHandler, OnModuleInit,
           undefined,
           message.summary,
           message.report,
+          message.openApi,
         );
         this.logger.log(`Task ${task.id} completed by agent ${agent.id}.`);
         return;

@@ -10,6 +10,7 @@ import {
   ExplorationReportSummary,
   ExplorationStatusBadge,
   ExplorationTaskTimeline,
+  OpenApiExportCard,
   ProcessingStatusBadge,
 } from "@/components/features/exploration-task";
 import { useExplorationTaskDetail } from "@/hooks/useExplorationTaskDetail";
@@ -201,6 +202,7 @@ export default function ExplorationTaskPage() {
   const report = snapshot?.report ?? null;
   const pages = snapshot?.pages ?? [];
   const events = snapshot?.detail.events ?? [];
+  const openApi = snapshot?.openApi ?? null;
 
   const progressPercent = Math.min(
     100,
@@ -487,6 +489,14 @@ export default function ExplorationTaskPage() {
             ) : (
               reportNoticeFor(task.explorationStatus)
             )}
+
+            <OpenApiExportCard
+              spec={openApi}
+              status={task.explorationStatus}
+              workspaceId={activeWorkspaceId}
+              taskId={task.id}
+              accessToken={session?.accessToken ?? null}
+            />
 
             <ExplorationPagesTable
               pages={pages}

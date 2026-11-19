@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Get,
@@ -8,13 +9,17 @@ import {
   Param,
   Post,
   Query,
+  Res,
   UseGuards,
 } from '@nestjs/common';
+import type { Response } from 'express';
 import type {
   ExplorationJobType,
+  ExplorationOpenApiFormat,
   ExplorationTask,
   ExplorationTaskCheckpoint,
   ExplorationTaskEvent,
+  ExplorationTaskOpenApi,
   ExplorationTaskPage,
   ExplorationTaskReport,
   ListExplorationTasksResponse,
@@ -126,6 +131,49 @@ export class ExplorationTasksController {
     @Param('taskId') taskId: string,
   ): Promise<{ report: ExplorationTaskReport | null }> {
     return { report: await this.tasks.getTaskReport(workspaceId, taskId) };
+  }
+
+  /**
+   * Whether the completed crawl produced an OpenAPI specification, and what it
+   * contains. Documents are read from the format-specific route below so this
+   * response stays small.
+   */
+  @Get(':taskId/openapi')
+  public async openApi(
+    @Param('workspaceId') workspaceId: string,
+    @Param('taskId') taskId: string,
+  ): Promise<{ spec: ExplorationTaskOpenApi | null }> {
+    return { spec: await this.tasks.getTaskOpenApi(workspaceId, taskId) };
+  }
+
+  /**
+   * Downloads one serialization of the stored specification.
+   *
+   * The bytes are returned exactly as the agent generated them; the control
+   * plane never re-serializes, so a digest taken locally still matches. A
+   * document omitted for exceeding the transport budget answers 409 rather than
+   * a partial file.
+   */
+  @Get(':taskId/openapi/:format')
+  public async openApiDocument(
+    @Param('workspaceId') workspaceId: string,
+    @Param('taskId') taskId: string,
+    @Param('format') format: string,
+    @Res({ passthrough: true }) response: Response,
+  ): Promise<string> {
+    if (format !== 'json' && format !== 'yaml') {
+      throw new BadRequestException("format must be 'json' or 'yaml'.");
+    }
+
+    const document = await this.tasks.getTaskOpenApiDocument(
+      workspaceId,
+      taskId,
+      format as ExplorationOpenApiFormat,
+    );
+    response.setHeader('Content-Type', `${document.contentType}; charset=utf-8`);
+    response.setHeader('Content-Disposition', `attachment; filename="openapi.${format}"`);
+    response.setHeader('Content-Length', Buffer.byteLength(document.content, 'utf8'));
+    return document.content;
   }
 
   @Post(':taskId/cancel')

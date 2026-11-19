@@ -1,8 +1,18 @@
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
-import type { CrawlPageResult, ExplorationReport, ExplorationTask } from '@luxray/shared';
+import type {
+  CrawlPageResult,
+  ExplorationOpenApiSpec,
+  ExplorationReport,
+  ExplorationTask,
+} from '@luxray/shared';
 import type { ExplorationWorker, ExplorationOutcome, PageObservation } from '@luxray/exploration-worker';
 import { DEFAULT_EXPLORATION_LIMITS } from '@luxray/exploration-worker';
+import {
+  applyOpenApiTransportBudget,
+  generateOpenApiSpec,
+  writeOpenApiArtifacts,
+} from './openapi-spec.js';
 import type { ExplorationJobResult, ExplorationJobRunner } from './task-executor.js';
 
 /**
@@ -139,6 +149,11 @@ export function createExplorationRunner(
     const pages = [...emitted.values()].sort((a, b) => a.sequence - b.sequence);
     const summary = outcome.run.summary;
 
+    // Specification generation is best effort: a crawl that observed API
+    // traffic should not fail because the document could not be synthesized or
+    // written. The report and the pages are the execution of record.
+    const { openApi, openApiSummary } = await buildOpenApi(task, outcome, options.logger);
+
     const report: ExplorationReport = {
       version: 1,
       taskId: task.id,
@@ -170,10 +185,70 @@ export function createExplorationRunner(
         ...summary,
         artifactDir: outcome.paths.dir,
         transactionsCaptured: outcome.transactionsCaptured,
+        openApi: openApiSummary,
       },
       report,
+      ...(openApi ? { openApi } : {}),
     };
   };
+}
+
+/**
+ * Generates the specification and its artifacts without letting a failure in
+ * this optional stage turn a completed crawl into a failed task.
+ */
+async function buildOpenApi(
+  task: ExplorationTask,
+  outcome: ExplorationOutcome,
+  logger: ExplorationRunnerOptions['logger'],
+): Promise<{
+  readonly openApi?: ExplorationOpenApiSpec;
+  readonly openApiSummary: Record<string, unknown>;
+}> {
+  try {
+    const generated = generateOpenApiSpec({
+      taskId: task.id,
+      attempt: task.attempts,
+      startUrl: task.startUrl,
+      title: task.name,
+      transactions: outcome.transactions ?? [],
+    });
+
+    if (!generated) {
+      return {
+        openApiSummary: { generated: false, reason: 'no-api-traffic' },
+      };
+    }
+
+    try {
+      await writeOpenApiArtifacts(outcome.paths.dir, generated);
+    } catch (error) {
+      logger?.warn(
+        `Could not write OpenAPI artifacts for task ${task.id}: ${(error as Error).message}`,
+      );
+    }
+
+    const payload = applyOpenApiTransportBudget(generated);
+    return {
+      openApi: payload,
+      openApiSummary: {
+        generated: true,
+        endpointCount: payload.summary.endpointCount,
+        schemaCount: payload.summary.schemaCount,
+        relationshipCount: payload.summary.relationshipCount,
+        jsonBytes: payload.summary.jsonBytes,
+        yamlBytes: payload.summary.yamlBytes,
+        omitted: payload.summary.omission !== null,
+      },
+    };
+  } catch (error) {
+    logger?.warn(
+      `Could not generate an OpenAPI specification for task ${task.id}: ${(error as Error).message}`,
+    );
+    return {
+      openApiSummary: { generated: false, reason: 'generation-failed' },
+    };
+  }
 }
 
 /**

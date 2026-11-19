@@ -210,6 +210,18 @@ importers:
       '@luxray/exploration-worker':
         specifier: workspace:*
         version: link:../../apps/exploration-worker
+      '@luxray/normalization':
+        specifier: workspace:*
+        version: link:../normalization
+      '@luxray/openapi-generator':
+        specifier: workspace:*
+        version: link:../openapi-generator
+      '@luxray/relationship-discovery':
+        specifier: workspace:*
+        version: link:../relationship-discovery
+      '@luxray/schema-inference':
+        specifier: workspace:*
+        version: link:../schema-inference
       '@luxray/shared':
         specifier: workspace:*
         version: link:../shared

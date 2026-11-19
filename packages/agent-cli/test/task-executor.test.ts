@@ -5,6 +5,7 @@ import type {
   AgentTaskClientMessage,
   AgentTaskNackMessage,
   AgentTaskOfferMessage,
+  ExplorationOpenApiSpec,
   ExplorationReport,
   ExplorationTask,
 } from '@luxray/shared';
@@ -287,9 +288,38 @@ describe('TaskExecutor', () => {
         seen.push({ taskId: task.id, startUrl: task.startUrl });
         execution.reportProgress(42, 'page 1/5');
         execution.checkpoint('pages:5', { pagesVisited: 5 });
+        const openApi: ExplorationOpenApiSpec = {
+          version: 1,
+          taskId: task.id,
+          attempt: task.attempts,
+          summary: {
+            version: '3.1.0',
+            endpointCount: 2,
+            schemaCount: 1,
+            relationshipCount: 0,
+            sourceTransactions: 3,
+            generatedAt: NOW,
+            jsonBytes: 18,
+            yamlBytes: 12,
+            omission: null,
+          },
+          json: {
+            format: 'json',
+            contentType: 'application/json',
+            byteLength: 18,
+            content: '{"openapi":"3.1.0"}',
+          },
+          yaml: {
+            format: 'yaml',
+            contentType: 'application/yaml',
+            byteLength: 12,
+            content: 'openapi: 3.1.0',
+          },
+        };
         return {
           summary: { pagesVisited: 5, transactionsCaptured: 17, artifactDir: '/tmp/run' },
           report: makeReport(task),
+          openApi,
         };
       },
     });
@@ -313,6 +343,11 @@ describe('TaskExecutor', () => {
     assert.equal(complete.report?.taskId, 'task_1');
     assert.equal(complete.report?.attempt, 1);
     assert.equal(complete.report?.outcome, 'completed');
+    // The generated specification rides in the same frame, so the control
+    // plane can store it in the same transaction as the report.
+    assert.equal(complete.openApi?.taskId, 'task_1');
+    assert.equal(complete.openApi?.summary.endpointCount, 2);
+    assert.equal(complete.openApi?.json?.content, '{"openapi":"3.1.0"}');
 
     const progress = messagesOfType(sent, 'task.progress');
     assert.ok(progress.some((message) => message.percent === 42));

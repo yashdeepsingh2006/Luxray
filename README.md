@@ -166,6 +166,8 @@ works) and require a bearer token whose subject is a member of the workspace.
 | `GET` | `/:taskId/checkpoints` | viewer | Checkpoint records, newest first |
 | `GET` | `/:taskId/pages` | viewer | Page observations streamed during the crawl |
 | `GET` | `/:taskId/report` | viewer | The structured report stored with the completion, or `null` |
+| `GET` | `/:taskId/openapi` | viewer | OpenAPI metadata stored with the completion, or `null` |
+| `GET` | `/:taskId/openapi/:format` | viewer | One stored document (`json` or `yaml`) as an attachment |
 | `POST` | `/:taskId/cancel` | member | Cancel and fence out the agent |
 | `POST` | `/:taskId/pause` | member | Pause and release the lease |
 | `POST` | `/:taskId/resume` | member | Return a paused task to the queue |
@@ -297,14 +299,49 @@ are rejected, `attempt` must be current, `taskId` and `startUrl` must match the
 stored task, auth URLs that embed credentials are refused, and the serialized
 form is capped at 64 KB. Failures keep `task.fail`; they never carry a report.
 
+**OpenAPI export.** When the crawl captured API traffic, the agent runs the
+existing normalization → schema-inference → relationship-discovery → generator
+pipeline over the completed `xhr`/`fetch` transactions and serializes an OpenAPI
+3.1.0 document as both JSON and YAML. The completion frame carries
+`openApi: { version, taskId, attempt, summary, json, yaml }`; the API validates
+and stores it in `exploration_task_openapi_specs` inside the same transaction
+as the report and the `COMPLETED` transition, so a specification cannot exist
+for a task that did not complete.
+
+Generation is deterministic. The generator's own `x-luxray-generated-at` is
+replaced with the crawl clock before serialization, so replaying identical
+traffic produces identical bytes; a replay of the same attempt with different
+document digests is rejected with `409` (`LEASE_CONFLICT`) like a report
+mismatch. The agent also writes both files to `openapi.json` and `openapi.yaml`
+in its artifact directory, which is the only copy when the documents do not
+travel.
+
+The documents are kept out of the 64 KB report payload and measured against a
+768 KiB transport budget. If both documents exceed it, they are omitted whole —
+never truncated, because a partial OpenAPI file would misdescribe the API — and
+the stored summary records `omission: { reason: 'too-large', limitBytes,
+byteLength }`. An oversized specification never fails the crawl: the omission is
+recorded and the completion proceeds normally.
+A crawl that observed no exportable API traffic stores no specification at all
+rather than an empty document.
+
+`GET /:taskId/openapi` returns metadata only. `GET /:taskId/openapi/:format`
+returns the document bytes exactly as the agent wrote them (the control plane
+never re-serializes), with `Content-Disposition: attachment`. An omitted
+document answers `409`: generation happened, but the bytes exist only on the
+agent's disk.
+
 **Dashboard task view.** The web app links each assigned task to
-`/tasks/:taskId`, which reads the task, its report, and its stored pages from
-the endpoints above. The report renders as metadata (totals, executed limits,
-authentication summary, digest, artifact directory) and the pages render in
-visit order exactly as the agent streamed them. The view polls while a task is
-in flight. A task without a report says so explicitly instead of looking empty,
-and a failed or cancelled run shows the pages it managed to store without
-pretending it produced a report.
+`/tasks/:taskId`, which reads the task, its report, its specification metadata,
+and its stored pages from the endpoints above. The report renders as metadata
+(totals, executed limits, authentication summary, digest, artifact directory),
+the specification card shows endpoint/schema/relationship counts with
+authenticated JSON and YAML downloads, and the pages render in visit order
+exactly as the agent streamed them. The view polls while a task is in flight. A
+task without a report says so explicitly instead of looking empty, a missing
+specification distinguishes "still running" from "nothing was stored", and a
+failed or cancelled run shows the pages it managed to store without pretending
+it produced a report.
 
 Kafka is required. With no broker on `KAFKA_BROKERS` (default
 `127.0.0.1:9092`), the API refuses to start with `StreamUnavailableError`, and
@@ -435,8 +472,12 @@ was, with its real duration and page count.
 When the crawl succeeds, the completion frame carries the structured report and
 the API stores it atomically with the `COMPLETED` status. Pages streamed during
 the run arrive first on the same task-keyed partition, so the report's
-`pageCount` and `pageDigest` always describe rows that are already stored. Read
-it back with `GET /v1/workspaces/:workspaceId/tasks/:taskId/report`.
+`pageCount` and `pageDigest` always describe rows that are already stored. If
+the crawl captured API traffic, the same frame also carries the generated
+OpenAPI 3.1.0 documents, stored in the same transaction and downloadable as JSON
+or YAML. Read the report back with
+`GET /v1/workspaces/:workspaceId/tasks/:taskId/report` and the specification
+with `GET /v1/workspaces/:workspaceId/tasks/:taskId/openapi`.
 
 #### Signing in to a site
 

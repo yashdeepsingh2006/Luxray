@@ -26,12 +26,13 @@ const TERMINAL_STATUSES: ReadonlySet<ExplorationTaskStatus> = new Set([
 ]);
 
 /**
- * Reads a task, its report and its pages as one snapshot.
+ * Reads a task, its report, its pages and its OpenAPI metadata as one snapshot.
  *
- * The three endpoints are backed by the same Postgres rows, so a snapshot can
+ * The four endpoints are backed by the same Postgres rows, so a snapshot can
  * briefly be one poll stale relative to another; that is fine because the
- * report and pages are immutable once written and the task row is the only
- * mutable part.
+ * report, pages and specification are immutable once written and the task row
+ * is the only mutable part. A terminal snapshot that missed a concurrent
+ * completion read heals on the next manual refresh.
  *
  * State carries the identity it was loaded for. If the route changes to a
  * different task without remounting, the previous snapshot and error are

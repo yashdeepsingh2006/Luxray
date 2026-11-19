@@ -564,6 +564,176 @@ describeWithDatabase('PostgreSQL adapters (integration)', () => {
       expect(pages.map((entry) => entry.url)).toEqual(['https://example.com/a']);
     });
 
+    it('stores the OpenAPI documents in the same completion transaction', async () => {
+      const agent = makeAgent();
+      await agents.create(agent);
+      const { task } = await createTask();
+      const now = Date.now();
+
+      const assigned = await tasks.transition('ws_1', task.id, {
+        from: ['QUEUED'],
+        to: 'INITIALIZING',
+        at: now,
+        patch: {
+          assignedAgentId: agent.id,
+          leaseId: 'lease_spec',
+          leaseExpiresAt: now + 60_000,
+          incrementAttempts: true,
+        },
+        event: event('ASSIGNED', 'QUEUED', 'INITIALIZING', now),
+      });
+      expect(assigned?.attempts).toBe(1);
+
+      const digest = `sha256:${crypto.createHash('sha256').update('1:https://example.com/a\n').digest('hex')}`;
+      const report: ExplorationReport = {
+        version: 1,
+        taskId: task.id,
+        attempt: 1,
+        outcome: 'completed',
+        startUrl: task.startUrl,
+        startedAt: now,
+        finishedAt: now + 10,
+        durationMs: 10,
+        truncatedByLimit: false,
+        limits: {
+          maxPages: 25,
+          maxDepth: 2,
+          pageTimeoutMs: 20_000,
+          settleTimeoutMs: 3_000,
+          maxDurationMs: 480_000,
+          checkpointEveryPages: 5,
+        },
+        totals: {
+          pagesVisited: 1,
+          pagesFailed: 0,
+          duplicatePages: 0,
+          authRequiredPages: 0,
+          transactionsCaptured: 2,
+          linksDiscovered: 0,
+          frontierRemaining: 0,
+        },
+        authentication: null,
+        pageCount: 1,
+        pageDigest: digest,
+        artifactDir: '/var/lib/luxray/artifacts/task',
+      };
+
+      const jsonContent = '{"openapi":"3.1.0","paths":{"/v1/users":{"get":{}}}}';
+      const yamlContent = 'openapi: 3.1.0\npaths:\n  /v1/users:\n    get: {}\n';
+      const openApi = {
+        attempt: 1,
+        agentId: agent.id,
+        summary: {
+          version: '3.1.0' as const,
+          endpointCount: 1,
+          schemaCount: 1,
+          relationshipCount: 0,
+          sourceTransactions: 2,
+          generatedAt: now,
+          jsonBytes: Buffer.byteLength(jsonContent, 'utf8'),
+          yamlBytes: Buffer.byteLength(yamlContent, 'utf8'),
+          omission: null,
+        },
+        json: {
+          content: jsonContent,
+          digest: `sha256:${crypto.createHash('sha256').update(jsonContent).digest('hex')}`,
+          byteLength: Buffer.byteLength(jsonContent, 'utf8'),
+        },
+        yaml: {
+          content: yamlContent,
+          digest: `sha256:${crypto.createHash('sha256').update(yamlContent).digest('hex')}`,
+          byteLength: Buffer.byteLength(yamlContent, 'utf8'),
+        },
+        receivedAt: now + 20,
+      };
+
+      const completed = await tasks.transition('ws_1', task.id, {
+        from: ['INITIALIZING'],
+        to: 'COMPLETED',
+        at: now + 20,
+        expectAttempt: 1,
+        patch: { completedAt: now + 20, leaseId: null, leaseExpiresAt: null },
+        report: {
+          attempt: 1,
+          agentId: agent.id,
+          pageCount: 1,
+          pageDigest: digest,
+          report,
+          receivedAt: now + 20,
+        },
+        openApi,
+        event: event('STATUS_CHANGED', 'INITIALIZING', 'COMPLETED', now + 20),
+      });
+
+      expect(completed?.explorationStatus).toBe('COMPLETED');
+      const stored = await tasks.findOpenApi('ws_1', task.id);
+      expect(stored?.attempt).toBe(1);
+      expect(stored?.summary.endpointCount).toBe(1);
+      expect(stored?.summary.omission).toBeNull();
+      expect(stored?.json?.content).toBe(jsonContent);
+      expect(stored?.json?.byteLength).toBe(Buffer.byteLength(jsonContent, 'utf8'));
+      expect(stored?.yaml?.content).toBe(yamlContent);
+
+      // The workspace predicate is part of the read, not a caller convention.
+      expect(await tasks.findOpenApi('ws_2', task.id)).toBeNull();
+    });
+
+    it('rolls the completion back when the specification row is invalid', async () => {
+      const agent = makeAgent();
+      await agents.create(agent);
+      const { task } = await createTask();
+      const now = Date.now();
+
+      await tasks.transition('ws_1', task.id, {
+        from: ['QUEUED'],
+        to: 'INITIALIZING',
+        at: now,
+        patch: {
+          assignedAgentId: agent.id,
+          leaseId: 'lease_bad_spec',
+          leaseExpiresAt: now + 60_000,
+          incrementAttempts: true,
+        },
+        event: event('ASSIGNED', 'QUEUED', 'INITIALIZING', now),
+      });
+
+      // The CHECK constraint rejects an omission whose size is not above the
+      // limit. The guarded UPDATE already ran in this transaction, so a failed
+      // insert must undo it: a task cannot be COMPLETED without its documents.
+      await expect(
+        tasks.transition('ws_1', task.id, {
+          from: ['INITIALIZING'],
+          to: 'COMPLETED',
+          at: now + 10,
+          expectAttempt: 1,
+          patch: { completedAt: now + 10, leaseId: null, leaseExpiresAt: null },
+          openApi: {
+            attempt: 1,
+            agentId: agent.id,
+            summary: {
+              version: '3.1.0',
+              endpointCount: 0,
+              schemaCount: 0,
+              relationshipCount: 0,
+              sourceTransactions: 1,
+              generatedAt: now,
+              jsonBytes: 10,
+              yamlBytes: 10,
+              omission: { reason: 'too-large', limitBytes: 100, byteLength: 20 },
+            },
+            json: null,
+            yaml: null,
+            receivedAt: now + 10,
+          },
+          event: event('STATUS_CHANGED', 'INITIALIZING', 'COMPLETED', now + 10),
+        }),
+      ).rejects.toThrow();
+
+      const current = await tasks.findById('ws_1', task.id);
+      expect(current?.explorationStatus).toBe('INITIALIZING');
+      expect(await tasks.findOpenApi('ws_1', task.id)).toBeNull();
+    });
+
     it('scopes an idempotency key to its workspace', async () => {
       await seedWorkspace('ws_2');
       const key = 'shared-key';

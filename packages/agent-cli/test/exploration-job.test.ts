@@ -103,6 +103,7 @@ function fakeWorker(): { worker: ExplorationWorker; requests: ExplorationRequest
           transactionsFile: `${request.artifactDir}/transactions.json`,
         },
         transactionsCaptured: 0,
+        transactions: [],
       };
     },
   } as unknown as ExplorationWorker;

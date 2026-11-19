@@ -1,6 +1,8 @@
 import type {
+  ExplorationOpenApiFormat,
   ExplorationTask,
   ExplorationTaskEvent,
+  ExplorationTaskOpenApi,
   ExplorationTaskPage,
   ExplorationTaskReport,
 } from "@luxray/shared";
@@ -35,14 +37,16 @@ export interface ExplorationTaskDetail {
 }
 
 /**
- * Everything the task page renders, read from three endpoints that all defer
- * to the same Postgres rows. Pages and the report are separate reads on
- * purpose: the report is metadata and never embeds the page list.
+ * Everything the task page renders, read from four endpoints that all defer
+ * to the same Postgres rows. Pages, the report and the OpenAPI metadata are
+ * separate reads on purpose: the report never embeds the page list, and the
+ * specification documents are fetched only when an operator asks for them.
  */
 export interface ExplorationTaskSnapshot {
   readonly detail: ExplorationTaskDetail;
   readonly report: ExplorationTaskReport | null;
   readonly pages: readonly ExplorationTaskPage[];
+  readonly openApi: ExplorationTaskOpenApi | null;
 }
 
 interface RequestContext {
@@ -170,17 +174,75 @@ export async function fetchExplorationTaskPages(
   return [...pages].sort((left, right) => left.sequence - right.sequence);
 }
 
+/**
+ * Metadata for a specification the crawl generated, or null when the crawl
+ * produced none. The documents themselves are not part of this read.
+ */
+export async function fetchExplorationTaskOpenApi(
+  request: SnapshotRequest,
+): Promise<ExplorationTaskOpenApi | null> {
+  const data = await requestJson<{ spec?: ExplorationTaskOpenApi | null }>(
+    `${taskPath(request.workspaceId, request.taskId)}/openapi`,
+    request,
+  );
+
+  return data?.spec ?? null;
+}
+
+/**
+ * Downloads one serialization as raw bytes.
+ *
+ * The API marks the response as an attachment, so a plain anchor would drop
+ * the bearer token; the browser fetch keeps the credential and hands the
+ * caller a blob to save under a filename it controls.
+ */
+export async function downloadExplorationTaskOpenApi(
+  request: SnapshotRequest & { readonly format: ExplorationOpenApiFormat },
+): Promise<Blob> {
+  const { workspaceId, taskId, format, accessToken, apiUrl = DASHBOARD_API_URL, signal } =
+    request;
+  const path = `${taskPath(workspaceId, taskId)}/openapi/${format}`;
+
+  let response: Response;
+  try {
+    response = await fetch(`${apiUrl}${path}`, {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        Accept: format === "json" ? "application/json" : "application/yaml",
+      },
+      cache: "no-store",
+      signal,
+    });
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") throw error;
+    throw new ExplorationApiError(
+      0,
+      `Could not reach the Luxray API at ${apiUrl}.`,
+    );
+  }
+
+  if (!response.ok) {
+    throw new ExplorationApiError(
+      response.status,
+      describeFailure(response.status, await readErrorMessage(response)),
+    );
+  }
+
+  return response.blob();
+}
+
 export async function fetchExplorationTaskSnapshot(
   request: SnapshotRequest,
 ): Promise<ExplorationTaskSnapshot> {
   const { workspaceId, taskId, accessToken, apiUrl, signal } = request;
   const shared = { accessToken, apiUrl, signal };
 
-  const [detail, report, pages] = await Promise.all([
+  const [detail, report, pages, openApi] = await Promise.all([
     fetchExplorationTaskDetail({ workspaceId, taskId, ...shared }),
     fetchExplorationTaskReport({ workspaceId, taskId, ...shared }),
     fetchExplorationTaskPages({ workspaceId, taskId, ...shared }),
+    fetchExplorationTaskOpenApi({ workspaceId, taskId, ...shared }),
   ]);
 
-  return { detail, report, pages };
+  return { detail, report, pages, openApi };
 }

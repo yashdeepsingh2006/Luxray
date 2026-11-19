@@ -134,6 +134,16 @@ By delegating the browser execution plane to a lightweight, user-owned local age
 > deduplicated page set without shipping it inside the completion frame, which
 > keeps the record well under Kafka's 1 MB limit. See
 > `GET /v1/workspaces/:ws/tasks/:id/report`.
+>
+> The same completion can carry the OpenAPI 3.1.0 documents generated from the
+> captured API transactions, serialized as both JSON and YAML and stored in the
+> same transaction under `exploration_task_openapi_specs`. Generation is
+> deterministic (the generator timestamp is pinned to the crawl clock), and
+> document digests take part in replay identity. The documents travel under a
+> separate 768 KiB budget; when they exceed it they are omitted whole and the
+> summary records why, rather than shipping a truncated spec. Metadata is read
+> from `GET /v1/workspaces/:ws/tasks/:id/openapi`; bytes from
+> `GET .../openapi/json` and `GET .../openapi/yaml`.
 
 To eliminate Head-of-Line (HoL) blocking on large response bodies and ensure reliable heartbeats:
 - **Tier 1 (Signaling & Control)**: Low-latency JSON over persistent outbound WebSocket (`wss://api.luxray.dev/v1/agent/socket`).

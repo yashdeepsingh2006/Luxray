@@ -1,4 +1,5 @@
 import 'reflect-metadata';
+import { BadRequestException } from '@nestjs/common';
 import type { WorkspaceRole } from '@luxray/shared';
 import { AgentEntity } from '../../agents/domain/agent.entity';
 import { InMemoryAgentRepository } from '../../agents/storage/in-memory-agent.repository';
@@ -219,6 +220,150 @@ describe('ExplorationTasksController', () => {
     );
     expect(queued.task.processingStatus).toBe('QUEUED');
     expect(queued.task.explorationStatus).toBe('COMPLETED');
+  });
+
+  it('serves the OpenAPI metadata and the raw documents', async () => {
+    const { controller, service, agents } = build();
+    const agent = new AgentEntity({
+      id: 'agent_openapi',
+      workspaceId: WORKSPACE,
+      userId: USER,
+      name: 'Agent',
+      platform: 'linux',
+      arch: 'x64',
+      version: '0.1.0',
+      status: 'CONNECTED',
+      tokenHash: 'hash-openapi',
+      keyPrefix: 'lux_agt_test',
+      registeredAt: Date.now(),
+    });
+    await agents.create(agent);
+
+    const created = await controller.create(
+      WORKSPACE,
+      { startUrl: 'https://example.com/' },
+      principal('member'),
+      undefined,
+    );
+
+    // A task that has not completed has no specification to offer.
+    await expect(controller.openApi(WORKSPACE, created.task.id)).resolves.toEqual({
+      spec: null,
+    });
+
+    const assigned = await controller.assign(
+      WORKSPACE,
+      created.task.id,
+      { agentId: agent.id },
+      principal('member'),
+    );
+    const leaseId = assigned.task.leaseId!;
+    await service.acknowledgeTask(WORKSPACE, agent.id, created.task.id, leaseId);
+
+    const json = '{"openapi":"3.1.0","paths":{}}';
+    const yaml = 'openapi: 3.1.0\npaths: {}\n';
+    const report = {
+      version: 1 as const,
+      taskId: created.task.id,
+      attempt: 1,
+      outcome: 'completed' as const,
+      startUrl: created.task.startUrl,
+      startedAt: 1_000,
+      finishedAt: 2_000,
+      durationMs: 1_000,
+      truncatedByLimit: false,
+      limits: {
+        maxPages: 25,
+        maxDepth: 2,
+        pageTimeoutMs: 20_000,
+        settleTimeoutMs: 3_000,
+        maxDurationMs: 480_000,
+        checkpointEveryPages: 5,
+      },
+      totals: {
+        pagesVisited: 1,
+        pagesFailed: 0,
+        duplicatePages: 0,
+        authRequiredPages: 0,
+        transactionsCaptured: 1,
+        linksDiscovered: 0,
+        frontierRemaining: 0,
+      },
+      authentication: null,
+      pageCount: 1,
+      pageDigest: `sha256:${'a'.repeat(64)}`,
+      artifactDir: '/var/lib/luxray/artifacts/task',
+    };
+    const spec = {
+      version: 1 as const,
+      taskId: created.task.id,
+      attempt: 1,
+      summary: {
+        version: '3.1.0' as const,
+        endpointCount: 1,
+        schemaCount: 0,
+        relationshipCount: 0,
+        sourceTransactions: 1,
+        generatedAt: 1_700_000_000_000,
+        jsonBytes: Buffer.byteLength(json, 'utf8'),
+        yamlBytes: Buffer.byteLength(yaml, 'utf8'),
+        omission: null,
+      },
+      json: {
+        format: 'json' as const,
+        contentType: 'application/json' as const,
+        byteLength: Buffer.byteLength(json, 'utf8'),
+        content: json,
+      },
+      yaml: {
+        format: 'yaml' as const,
+        contentType: 'application/yaml' as const,
+        byteLength: Buffer.byteLength(yaml, 'utf8'),
+        content: yaml,
+      },
+    };
+
+    await service.reportAgentStatus(
+      WORKSPACE,
+      agent.id,
+      created.task.id,
+      leaseId,
+      'COMPLETED',
+      undefined,
+      undefined,
+      report,
+      spec,
+    );
+
+    const metadata = await controller.openApi(WORKSPACE, created.task.id);
+    expect(metadata.spec).toMatchObject({
+      taskId: created.task.id,
+      attempt: 1,
+      summary: { endpointCount: 1, jsonBytes: spec.summary.jsonBytes },
+    });
+
+    const response = { setHeader: jest.fn() } as unknown as Parameters<
+      ExplorationTasksController['openApiDocument']
+    >[3];
+    const content = await controller.openApiDocument(
+      WORKSPACE,
+      created.task.id,
+      'json',
+      response,
+    );
+    expect(content).toBe(json);
+    expect(response.setHeader).toHaveBeenCalledWith(
+      'Content-Type',
+      'application/json; charset=utf-8',
+    );
+    expect(response.setHeader).toHaveBeenCalledWith(
+      'Content-Disposition',
+      'attachment; filename="openapi.json"',
+    );
+
+    await expect(
+      controller.openApiDocument(WORKSPACE, created.task.id, 'xml', response),
+    ).rejects.toBeInstanceOf(BadRequestException);
   });
 
   it('exposes mutations at member level and pipeline/checkpoint writes at admin level', () => {

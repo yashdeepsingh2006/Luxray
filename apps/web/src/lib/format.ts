@@ -50,3 +50,20 @@ export function formatCount(value: number | null | undefined): string {
   if (value === null || value === undefined) return "—";
   return value.toLocaleString();
 }
+
+/** Byte sizes for download affordances: `640 B`, `12.4 KB`, `1.1 MB`. */
+export function formatBytes(value: number | null | undefined): string {
+  if (value === null || value === undefined) return "—";
+  if (!Number.isFinite(value) || value < 0) return "—";
+  if (value < 1_024) return `${Math.round(value)} B`;
+
+  const units = ["KB", "MB", "GB"] as const;
+  let scaled = value / 1_024;
+  let unitIndex = 0;
+  while (scaled >= 1_024 && unitIndex < units.length - 1) {
+    scaled /= 1_024;
+    unitIndex += 1;
+  }
+
+  return `${scaled.toFixed(scaled >= 100 ? 0 : 1)} ${units[unitIndex]}`;
+}

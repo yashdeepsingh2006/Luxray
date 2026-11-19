@@ -12,6 +12,9 @@ import * as crypto from 'node:crypto';
 import type {
   CrawlPageResult,
   ExplorationJobType,
+  ExplorationOpenApiDocument,
+  ExplorationOpenApiFormat,
+  ExplorationOpenApiSummary,
   ExplorationReport,
   ExplorationReportAuthentication,
   ExplorationReportLimits,
@@ -19,6 +22,7 @@ import type {
   ExplorationTask,
   ExplorationTaskCheckpoint,
   ExplorationTaskEvent,
+  ExplorationTaskOpenApi,
   ExplorationTaskPage,
   ExplorationTaskProgress,
   ExplorationTaskReport,
@@ -32,11 +36,15 @@ import { CONFIG, type AppConfig } from '../../../config/app-config';
 import { AGENT_REPOSITORY, type AgentRepository } from '../../agents/domain/agent.repository';
 import { ExplorationTaskEntity } from '../domain/exploration-task.entity';
 import type {
+  StoredTaskOpenApi,
   TaskCursor,
+  TransitionOpenApiDocumentInput,
+  TransitionOpenApiInput,
   TransitionReportInput,
 } from '../domain/task.repository';
 import {
   TASK_REPOSITORY,
+  TaskOpenApiConflictError,
   TaskReportConflictError,
   type ExplorationTaskRepository,
 } from '../domain/task.repository';
@@ -120,6 +128,31 @@ const REPORT_AUTH_STRATEGIES = [
 ] as const;
 
 const REPORT_DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
+
+/**
+ * A specification is generated, not typed by an operator: this is a sanity
+ * ceiling, not a product limit. The agent's transport budget is 768 KiB for
+ * both documents together; the API accepts a little more so a policy change in
+ * the agent does not require a lockstep server release.
+ */
+const MAX_OPENAPI_DOCUMENT_BYTES = 900 * 1024;
+const MAX_OPENAPI_TOTAL_BYTES = 1024 * 1024;
+const MAX_OPENAPI_ENDPOINTS = 100_000;
+const MAX_OPENAPI_RELATIONSHIPS = 1_000_000;
+const OPENAPI_KEYS = ['version', 'taskId', 'attempt', 'summary', 'json', 'yaml'] as const;
+const OPENAPI_SUMMARY_KEYS = [
+  'version',
+  'endpointCount',
+  'schemaCount',
+  'relationshipCount',
+  'sourceTransactions',
+  'generatedAt',
+  'jsonBytes',
+  'yamlBytes',
+  'omission',
+] as const;
+const OPENAPI_DOCUMENT_KEYS = ['format', 'contentType', 'byteLength', 'content'] as const;
+const OPENAPI_OMISSION_KEYS = ['reason', 'limitBytes', 'byteLength'] as const;
 
 const DOMAIN_PATTERN =
   /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -372,6 +405,61 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
   ): Promise<ExplorationTaskReport | null> {
     await this.requireTask(workspaceId, taskId);
     return this.repository.findReport(workspaceId, taskId);
+  }
+
+  /**
+   * Metadata about the specification generated for the completed attempt.
+   *
+   * Null when the crawl saw no API traffic. The documents themselves are read
+   * from {@link getTaskOpenApiDocument}, so listing what is available does not
+   * transfer hundreds of kilobytes.
+   */
+  public async getTaskOpenApi(
+    workspaceId: string,
+    taskId: string,
+  ): Promise<ExplorationTaskOpenApi | null> {
+    await this.requireTask(workspaceId, taskId);
+    const stored = await this.repository.findOpenApi(workspaceId, taskId);
+    if (!stored) return null;
+    return {
+      taskId: stored.taskId,
+      attempt: stored.attempt,
+      agentId: stored.agentId,
+      receivedAt: stored.receivedAt,
+      summary: stored.summary,
+    };
+  }
+
+  /**
+   * One serialization of the stored specification.
+   *
+   * A spec whose content was omitted because it exceeded the transport budget
+   * is a conflict, not a missing resource: the generation happened, the bytes
+   * are only on the agent's disk.
+   */
+  public async getTaskOpenApiDocument(
+    workspaceId: string,
+    taskId: string,
+    format: ExplorationOpenApiFormat,
+  ): Promise<ExplorationOpenApiDocument> {
+    await this.requireTask(workspaceId, taskId);
+    const stored = await this.repository.findOpenApi(workspaceId, taskId);
+    if (!stored) {
+      throw new NotFoundException('No OpenAPI specification was generated for this task.');
+    }
+
+    const document = format === 'json' ? stored.json : stored.yaml;
+    if (!document) {
+      const omission = stored.summary.omission;
+      throw new ConflictException(
+        omission
+          ? `The OpenAPI ${format} document was not uploaded: ${omission.byteLength} bytes ` +
+              `exceeded the ${omission.limitBytes}-byte transport budget. ` +
+              'The agent wrote it to the task artifact directory.'
+          : `The OpenAPI ${format} document is not available.`,
+      );
+    }
+    return document;
   }
 
   /**
@@ -792,6 +880,11 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
        * COMPLETED; it is stored in the same transaction as the transition.
        */
       readonly crawlReport?: unknown;
+      /**
+       * OpenAPI documents generated from the same crawl. Separate from the
+       * report because a specification is much larger than crawl metadata.
+       */
+      readonly openApi?: unknown;
     },
   ): Promise<ExplorationTask> {
     if (!(REPORTABLE_EXPLORATION_STATUSES as readonly string[]).includes(report.status)) {
@@ -813,9 +906,26 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
       report.crawlReport === undefined
         ? undefined
         : this.normalizeCrawlReport(report.crawlReport, task, now);
+    const storedOpenApi =
+      report.openApi === undefined
+        ? undefined
+        : this.normalizeOpenApiSpec(report.openApi, task, now);
 
     if (storedReport && report.status !== 'COMPLETED') {
       throw new BadRequestException('A crawl report accompanies only a COMPLETED status.');
+    }
+    if (storedOpenApi && report.status !== 'COMPLETED') {
+      throw new BadRequestException('An OpenAPI specification accompanies only a COMPLETED status.');
+    }
+    if (storedOpenApi && !storedReport) {
+      throw new BadRequestException(
+        'An OpenAPI specification must accompany the crawl report of the same attempt.',
+      );
+    }
+    if (storedOpenApi && storedReport && storedOpenApi.attempt !== storedReport.attempt) {
+      throw new BadRequestException(
+        'The OpenAPI specification and the crawl report must describe the same attempt.',
+      );
     }
 
     if (task.explorationStatus === report.status) {
@@ -824,6 +934,9 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
       // contradiction, not a duplicate, and is rejected instead of overwriting.
       if (storedReport) {
         await this.assertStoredReportMatches(workspaceId, taskId, storedReport);
+      }
+      if (storedOpenApi) {
+        await this.assertStoredOpenApiMatches(workspaceId, taskId, storedOpenApi);
       }
       return task.toDto();
     }
@@ -851,6 +964,7 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
         // requeued and reassigned between the read and this write loses.
         expectAttempt: storedReport?.attempt,
         report: storedReport,
+        openApi: storedOpenApi,
         patch: {
           lastError: report.status === 'FAILED' ? error : null,
           completedAt: report.status === 'COMPLETED' ? now : null,
@@ -881,6 +995,9 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
       if (err instanceof TaskReportConflictError) {
         throw new ConflictException(err.message);
       }
+      if (err instanceof TaskOpenApiConflictError) {
+        throw new ConflictException(err.message);
+      }
       throw err;
     }
 
@@ -901,6 +1018,9 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
       // mistaken for a duplicate.
       if (storedReport) {
         await this.assertStoredReportMatches(workspaceId, taskId, storedReport);
+      }
+      if (storedOpenApi) {
+        await this.assertStoredOpenApiMatches(workspaceId, taskId, storedOpenApi);
       }
       return current.toDto();
     }
@@ -1186,6 +1306,7 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
     error?: string,
     summary?: Record<string, unknown>,
     crawlReport?: unknown,
+    openApi?: unknown,
   ): Promise<ExplorationTask> {
     const task = await this.requireTask(workspaceId, taskId);
     this.assertAgentOwnership(task, agentId);
@@ -1200,6 +1321,7 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
       leaseId,
       summary,
       crawlReport,
+      openApi,
     });
   }
 
@@ -1739,6 +1861,281 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  /**
+   * A redelivered completion must describe the same specification. Timestamps
+   * are bookkeeping and are not compared: regenerating the same traffic yields
+   * the same bytes, just at a different moment.
+   */
+  private async assertStoredOpenApiMatches(
+    workspaceId: string,
+    taskId: string,
+    incoming: TransitionOpenApiInput,
+  ): Promise<void> {
+    const stored = await this.repository.findOpenApi(workspaceId, taskId, incoming.attempt);
+    if (!stored) {
+      throw new ConflictException(
+        'Task is already completed without a stored specification; one cannot be attached now.',
+      );
+    }
+    if (!sameOpenApi(stored, incoming)) {
+      throw new ConflictException(
+        `A different OpenAPI specification is already stored for attempt ${incoming.attempt}.`,
+      );
+    }
+  }
+
+  private normalizeOpenApiSpec(
+    raw: unknown,
+    task: ExplorationTaskEntity,
+    receivedAt: number,
+  ): TransitionOpenApiInput {
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+      throw new BadRequestException('openApi must be a JSON object.');
+    }
+
+    const value = raw as Record<string, unknown>;
+    this.assertExactKeys(value, OPENAPI_KEYS, 'openApi');
+
+    if (value.version !== 1) {
+      throw new BadRequestException('openApi.version must be 1.');
+    }
+    if (value.taskId !== task.id) {
+      throw new BadRequestException('openApi.taskId does not match the task.');
+    }
+    if (task.assignedAgentId === null) {
+      throw new BadRequestException(
+        'An OpenAPI specification can only be supplied by the assigned agent.',
+      );
+    }
+
+    const attempt = this.reportInteger(
+      value.attempt,
+      'openApi.attempt',
+      1,
+      task.maxAttempts,
+    );
+    if (attempt !== task.attempts) {
+      throw new BadRequestException(
+        `openApi.attempt must be the current attempt (${task.attempts}).`,
+      );
+    }
+
+    const summary = this.normalizeOpenApiSummary(value.summary);
+    const json =
+      value.json === null ? null : this.normalizeOpenApiDocument(value.json, 'json');
+    const yaml =
+      value.yaml === null ? null : this.normalizeOpenApiDocument(value.yaml, 'yaml');
+
+    const omission = summary.omission;
+    if (omission) {
+      if (json !== null || yaml !== null) {
+        throw new BadRequestException(
+          'An omitted OpenAPI specification must not carry document content.',
+        );
+      }
+      if (summary.jsonBytes + summary.yamlBytes !== omission.byteLength) {
+        throw new BadRequestException(
+          'openApi.summary.omission.byteLength must equal jsonBytes + yamlBytes.',
+        );
+      }
+    } else {
+      if (json === null || yaml === null) {
+        throw new BadRequestException(
+          'openApi.json and openApi.yaml are required unless the content was omitted.',
+        );
+      }
+      if (
+        json.byteLength !== summary.jsonBytes ||
+        yaml.byteLength !== summary.yamlBytes
+      ) {
+        throw new BadRequestException(
+          'openApi.summary byte counts must match the document lengths.',
+        );
+      }
+    }
+
+    return {
+      attempt,
+      agentId: task.assignedAgentId,
+      summary,
+      json: json === null ? null : toTransitionDocument(json),
+      yaml: yaml === null ? null : toTransitionDocument(yaml),
+      receivedAt,
+    };
+  }
+
+  private normalizeOpenApiSummary(raw: unknown): ExplorationOpenApiSummary {
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+      throw new BadRequestException('openApi.summary must be a JSON object.');
+    }
+    const value = raw as Record<string, unknown>;
+    this.assertExactKeys(value, OPENAPI_SUMMARY_KEYS, 'openApi.summary');
+
+    if (value.version !== '3.1.0') {
+      throw new BadRequestException("openApi.summary.version must be '3.1.0'.");
+    }
+
+    const jsonBytes = this.reportInteger(
+      value.jsonBytes,
+      'openApi.summary.jsonBytes',
+      0,
+      MAX_OPENAPI_DOCUMENT_BYTES,
+    );
+    const yamlBytes = this.reportInteger(
+      value.yamlBytes,
+      'openApi.summary.yamlBytes',
+      0,
+      MAX_OPENAPI_DOCUMENT_BYTES,
+    );
+    if (jsonBytes + yamlBytes > MAX_OPENAPI_TOTAL_BYTES) {
+      throw new BadRequestException(
+        `openApi documents must total at most ${MAX_OPENAPI_TOTAL_BYTES} bytes.`,
+      );
+    }
+
+    const omission = this.normalizeOpenApiOmission(value.omission);
+    if (omission === null && (jsonBytes === 0 || yamlBytes === 0)) {
+      throw new BadRequestException(
+        'openApi.summary byte counts must be positive when nothing was omitted.',
+      );
+    }
+
+    return {
+      version: '3.1.0',
+      endpointCount: this.reportInteger(
+        value.endpointCount,
+        'openApi.summary.endpointCount',
+        0,
+        MAX_OPENAPI_ENDPOINTS,
+      ),
+      schemaCount: this.reportInteger(
+        value.schemaCount,
+        'openApi.summary.schemaCount',
+        0,
+        MAX_OPENAPI_ENDPOINTS,
+      ),
+      relationshipCount: this.reportInteger(
+        value.relationshipCount,
+        'openApi.summary.relationshipCount',
+        0,
+        MAX_OPENAPI_RELATIONSHIPS,
+      ),
+      sourceTransactions: this.reportInteger(
+        value.sourceTransactions,
+        'openApi.summary.sourceTransactions',
+        1,
+      ),
+      generatedAt: this.reportInteger(value.generatedAt, 'openApi.summary.generatedAt', 1),
+      jsonBytes,
+      yamlBytes,
+      omission,
+    };
+  }
+
+  private normalizeOpenApiOmission(raw: unknown): ExplorationOpenApiSummary['omission'] {
+    if (raw === null) return null;
+    if (typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new BadRequestException('openApi.summary.omission must be an object or null.');
+    }
+    const value = raw as Record<string, unknown>;
+    this.assertExactKeys(value, OPENAPI_OMISSION_KEYS, 'openApi.summary.omission');
+
+    if (value.reason !== 'too-large') {
+      throw new BadRequestException("openApi.summary.omission.reason must be 'too-large'.");
+    }
+    const limitBytes = this.reportInteger(
+      value.limitBytes,
+      'openApi.summary.omission.limitBytes',
+      1,
+      MAX_OPENAPI_TOTAL_BYTES,
+    );
+    const byteLength = this.reportInteger(
+      value.byteLength,
+      'openApi.summary.omission.byteLength',
+      1,
+      MAX_OPENAPI_DOCUMENT_BYTES * 2,
+    );
+    if (byteLength <= limitBytes) {
+      throw new BadRequestException(
+        'openApi.summary.omission.byteLength must exceed the recorded limit.',
+      );
+    }
+
+    return { reason: 'too-large', limitBytes, byteLength };
+  }
+
+  private normalizeOpenApiDocument(
+    raw: unknown,
+    expectedFormat: ExplorationOpenApiFormat,
+  ): ExplorationOpenApiDocument {
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+      throw new BadRequestException(`openApi.${expectedFormat} must be a JSON object.`);
+    }
+    const value = raw as Record<string, unknown>;
+    this.assertExactKeys(value, OPENAPI_DOCUMENT_KEYS, `openApi.${expectedFormat}`);
+
+    const field = `openApi.${expectedFormat}`;
+    if (value.format !== expectedFormat) {
+      throw new BadRequestException(`${field}.format must be '${expectedFormat}'.`);
+    }
+    const expectedContentType =
+      expectedFormat === 'json' ? 'application/json' : 'application/yaml';
+    if (value.contentType !== expectedContentType) {
+      throw new BadRequestException(`${field}.contentType must be '${expectedContentType}'.`);
+    }
+    if (typeof value.content !== 'string' || value.content.length === 0) {
+      throw new BadRequestException(`${field}.content must be a non-empty string.`);
+    }
+
+    const byteLength = this.reportInteger(
+      value.byteLength,
+      `${field}.byteLength`,
+      1,
+      MAX_OPENAPI_DOCUMENT_BYTES,
+    );
+    if (Buffer.byteLength(value.content, 'utf8') !== byteLength) {
+      throw new BadRequestException(`${field}.byteLength does not match the content.`);
+    }
+
+    if (expectedFormat === 'json') {
+      this.assertJsonDocument(value.content, field);
+    } else if (!/^openapi:\s*3\.1\.0\s*$/m.test(value.content) || !/^paths:/m.test(value.content)) {
+      throw new BadRequestException(
+        `${field}.content must be an OpenAPI 3.1.0 YAML document with a paths section.`,
+      );
+    }
+
+    return {
+      format: expectedFormat,
+      contentType: expectedContentType,
+      byteLength,
+      content: value.content,
+    };
+  }
+
+  private assertJsonDocument(content: string, field: string): void {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(content);
+    } catch {
+      throw new BadRequestException(`${field}.content is not valid JSON.`);
+    }
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      throw new BadRequestException(`${field}.content must be a JSON object.`);
+    }
+    const document = parsed as Record<string, unknown>;
+    if (document.openapi !== '3.1.0') {
+      throw new BadRequestException(`${field}.content must declare openapi 3.1.0.`);
+    }
+    if (
+      typeof document.paths !== 'object' ||
+      document.paths === null ||
+      Array.isArray(document.paths)
+    ) {
+      throw new BadRequestException(`${field}.content must contain a paths object.`);
+    }
+  }
+
   private normalizeSummary(raw: unknown): Record<string, unknown> | null {
     if (raw === undefined || raw === null) return null;
     if (typeof raw !== 'object' || Array.isArray(raw)) {
@@ -1990,6 +2387,49 @@ function fingerprintOf(input: {
       'utf8',
     )
     .digest('hex');
+}
+
+/**
+ * Hashes the exact bytes that will be stored so a replay is compared without
+ * re-serializing: the digest is the identity of the document, not of its graph.
+ */
+function toTransitionDocument(
+  document: ExplorationOpenApiDocument,
+): TransitionOpenApiDocumentInput {
+  return {
+    content: document.content,
+    digest: `sha256:${crypto.createHash('sha256').update(document.content, 'utf8').digest('hex')}`,
+    byteLength: document.byteLength,
+  };
+}
+
+/**
+ * Replay identity for a specification: the serialized documents, their sizes
+ * and the omission reason. `generatedAt` and `receivedAt` travel with the
+ * payload but describe when it was produced, not what it says.
+ */
+function sameOpenApi(stored: StoredTaskOpenApi, incoming: TransitionOpenApiInput): boolean {
+  const storedOmission = stored.summary.omission;
+  const incomingOmission = incoming.summary.omission;
+  const omissionMatches =
+    storedOmission === null
+      ? incomingOmission === null
+      : incomingOmission !== null &&
+        storedOmission.reason === incomingOmission.reason &&
+        storedOmission.limitBytes === incomingOmission.limitBytes &&
+        storedOmission.byteLength === incomingOmission.byteLength;
+
+  return (
+    stored.summary.endpointCount === incoming.summary.endpointCount &&
+    stored.summary.schemaCount === incoming.summary.schemaCount &&
+    stored.summary.relationshipCount === incoming.summary.relationshipCount &&
+    stored.summary.sourceTransactions === incoming.summary.sourceTransactions &&
+    stored.summary.jsonBytes === incoming.summary.jsonBytes &&
+    stored.summary.yamlBytes === incoming.summary.yamlBytes &&
+    (stored.json?.content ?? null) === (incoming.json?.content ?? null) &&
+    (stored.yaml?.content ?? null) === (incoming.yaml?.content ?? null) &&
+    omissionMatches
+  );
 }
 
 function encodeCursor(cursor: TaskCursor): string {

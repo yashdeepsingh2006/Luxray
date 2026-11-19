@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import * as crypto from 'node:crypto';
 import type { PoolClient } from 'pg';
 import type {
+  ExplorationOpenApiDocument,
   ExplorationTaskCheckpoint,
   ExplorationTaskEvent,
   ExplorationTaskEventType,
@@ -17,6 +18,7 @@ import { DatabaseService } from '../../../database/database.service';
 import type {
   ExplorationTaskCheckpointRow,
   ExplorationTaskEventRow,
+  ExplorationTaskOpenApiRow,
   ExplorationTaskPageRow,
   ExplorationTaskReportRow,
   ExplorationTaskRow,
@@ -30,11 +32,16 @@ import type {
   ExplorationTaskRepository,
   NewTaskEvent,
   ProcessingTransitionInput,
+  StoredTaskOpenApi,
   TaskListQuery,
   TaskPage,
   TaskTransitionInput,
+  TransitionOpenApiInput,
 } from '../domain/task.repository';
-import { TaskReportConflictError } from '../domain/task.repository';
+import {
+  TaskOpenApiConflictError,
+  TaskReportConflictError,
+} from '../domain/task.repository';
 import { ACTIVE_EXPLORATION_STATUSES, CHECKPOINTABLE_EXPLORATION_STATUSES } from '../domain/task-status';
 
 const TASK_COLUMNS = `
@@ -56,6 +63,13 @@ const CHECKPOINT_COLUMNS = `
 
 const REPORT_COLUMNS = `
   task_id, attempt, workspace_id, agent_id, report, page_count, page_digest, received_at
+`;
+
+const OPENAPI_COLUMNS = `
+  task_id, attempt, workspace_id, agent_id, spec_version, endpoint_count, schema_count,
+  relationship_count, source_transactions, json_content, yaml_content, json_digest,
+  yaml_digest, json_bytes, yaml_bytes, omission_reason, omission_limit_bytes,
+  omission_bytes, generated_at, received_at
 `;
 
 function toEntity(row: ExplorationTaskRow): ExplorationTaskEntity {
@@ -145,6 +159,85 @@ function toStoredReport(row: ExplorationTaskReportRow): ExplorationTaskReport {
     pageDigest: row.page_digest,
     report: row.report,
   };
+}
+
+function toStoredOpenApi(row: ExplorationTaskOpenApiRow): StoredTaskOpenApi {
+  const json: ExplorationOpenApiDocument | null =
+    row.json_content === null
+      ? null
+      : {
+          format: 'json',
+          contentType: 'application/json',
+          byteLength: Number(row.json_bytes),
+          content: row.json_content,
+        };
+  const yaml: ExplorationOpenApiDocument | null =
+    row.yaml_content === null
+      ? null
+      : {
+          format: 'yaml',
+          contentType: 'application/yaml',
+          byteLength: Number(row.yaml_bytes),
+          content: row.yaml_content,
+        };
+
+  return {
+    taskId: row.task_id,
+    attempt: Number(row.attempt),
+    agentId: row.agent_id,
+    receivedAt: Number(row.received_at),
+    summary: {
+      version: '3.1.0',
+      endpointCount: Number(row.endpoint_count),
+      schemaCount: Number(row.schema_count),
+      relationshipCount: Number(row.relationship_count),
+      sourceTransactions: Number(row.source_transactions),
+      generatedAt: Number(row.generated_at),
+      jsonBytes: Number(row.json_bytes),
+      yamlBytes: Number(row.yaml_bytes),
+      omission:
+        row.omission_reason === null
+          ? null
+          : {
+              reason: 'too-large',
+              limitBytes: Number(row.omission_limit_bytes),
+              byteLength: Number(row.omission_bytes),
+            },
+    },
+    json,
+    yaml,
+  };
+}
+
+/**
+ * Identity of a stored specification for replay handling.
+ *
+ * `generatedAt` and `receivedAt` are deliberately excluded: a redelivery or a
+ * deterministic regeneration of the same traffic describes the same API even
+ * when it was produced a moment later. Content digests carry the real identity.
+ */
+function sameOpenApi(row: ExplorationTaskOpenApiRow, incoming: TransitionOpenApiInput): boolean {
+  const omission = incoming.summary.omission;
+  const omissionMatches =
+    omission === null
+      ? row.omission_reason === null &&
+        row.omission_limit_bytes === null &&
+        row.omission_bytes === null
+      : row.omission_reason === omission.reason &&
+        Number(row.omission_limit_bytes) === omission.limitBytes &&
+        Number(row.omission_bytes) === omission.byteLength;
+
+  return (
+    row.json_digest === (incoming.json?.digest ?? null) &&
+    row.yaml_digest === (incoming.yaml?.digest ?? null) &&
+    Number(row.endpoint_count) === incoming.summary.endpointCount &&
+    Number(row.schema_count) === incoming.summary.schemaCount &&
+    Number(row.relationship_count) === incoming.summary.relationshipCount &&
+    Number(row.source_transactions) === incoming.summary.sourceTransactions &&
+    Number(row.json_bytes) === incoming.summary.jsonBytes &&
+    Number(row.yaml_bytes) === incoming.summary.yamlBytes &&
+    omissionMatches
+  );
 }
 
 async function insertEvent(
@@ -404,6 +497,10 @@ export class PostgresTaskRepository implements ExplorationTaskRepository {
         await this.insertReport(client, workspaceId, id, input.report);
       }
 
+      if (input.openApi) {
+        await this.insertOpenApi(client, workspaceId, id, input.openApi);
+      }
+
       await insertEvent(client, id, input.event);
       return toEntity(row);
     });
@@ -448,6 +545,63 @@ export class PostgresTaskRepository implements ExplorationTaskRepository {
         report.pageCount,
         report.pageDigest,
         report.receivedAt,
+      ],
+    );
+  }
+
+  private async insertOpenApi(
+    client: PoolClient,
+    workspaceId: string,
+    taskId: string,
+    spec: TransitionOpenApiInput,
+  ): Promise<void> {
+    const existing = await client.query<ExplorationTaskOpenApiRow>(
+      `SELECT ${OPENAPI_COLUMNS}
+         FROM exploration_task_openapi_specs
+        WHERE task_id = $1 AND attempt = $2`,
+      [taskId, spec.attempt],
+    );
+
+    const stored = existing.rows[0];
+    if (stored) {
+      if (!sameOpenApi(stored, spec)) {
+        throw new TaskOpenApiConflictError(
+          `A different OpenAPI specification is already stored for attempt ${spec.attempt}.`,
+        );
+      }
+      return;
+    }
+
+    const omission = spec.summary.omission;
+    await client.query(
+      `INSERT INTO exploration_task_openapi_specs
+         (task_id, attempt, workspace_id, agent_id, spec_version, endpoint_count,
+          schema_count, relationship_count, source_transactions, json_content,
+          yaml_content, json_digest, yaml_digest, json_bytes, yaml_bytes,
+          omission_reason, omission_limit_bytes, omission_bytes, generated_at, received_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
+               $16, $17, $18, $19, $20)`,
+      [
+        taskId,
+        spec.attempt,
+        workspaceId,
+        spec.agentId,
+        spec.summary.version,
+        spec.summary.endpointCount,
+        spec.summary.schemaCount,
+        spec.summary.relationshipCount,
+        spec.summary.sourceTransactions,
+        spec.json?.content ?? null,
+        spec.yaml?.content ?? null,
+        spec.json?.digest ?? null,
+        spec.yaml?.digest ?? null,
+        spec.summary.jsonBytes,
+        spec.summary.yamlBytes,
+        omission?.reason ?? null,
+        omission?.limitBytes ?? null,
+        omission?.byteLength ?? null,
+        spec.summary.generatedAt,
+        spec.receivedAt,
       ],
     );
   }
@@ -836,6 +990,32 @@ export class PostgresTaskRepository implements ExplorationTaskRepository {
 
     const row = result.rows[0];
     return row ? toStoredReport(row) : null;
+  }
+
+  public async findOpenApi(
+    workspaceId: string,
+    taskId: string,
+    attempt?: number,
+  ): Promise<StoredTaskOpenApi | null> {
+    const result =
+      attempt === undefined
+        ? await this.db.query<ExplorationTaskOpenApiRow>(
+            `SELECT ${OPENAPI_COLUMNS}
+               FROM exploration_task_openapi_specs
+              WHERE workspace_id = $1 AND task_id = $2
+              ORDER BY attempt DESC
+              LIMIT 1`,
+            [workspaceId, taskId],
+          )
+        : await this.db.query<ExplorationTaskOpenApiRow>(
+            `SELECT ${OPENAPI_COLUMNS}
+               FROM exploration_task_openapi_specs
+              WHERE workspace_id = $1 AND task_id = $2 AND attempt = $3`,
+            [workspaceId, taskId, attempt],
+          );
+
+    const row = result.rows[0];
+    return row ? toStoredOpenApi(row) : null;
   }
 
   public async findExpiredLeases(

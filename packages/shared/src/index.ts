@@ -772,6 +772,15 @@ export interface AgentTaskCompleteMessage extends BaseAgentMessage {
    * report also cannot be applied before the pages it describes.
    */
   readonly report?: ExplorationReport;
+  /**
+   * OpenAPI documents generated from the crawl's captured traffic.
+   *
+   * Separate from {@link report} because a specification is not crawl
+   * metadata: it can be hundreds of kilobytes, while the report is capped at
+   * 64 KiB. Both are still written in the same transaction as the COMPLETED
+   * transition.
+   */
+  readonly openApi?: ExplorationOpenApiSpec;
 }
 
 export interface AgentTaskFailMessage extends BaseAgentMessage {
@@ -1278,6 +1287,88 @@ export interface ExplorationTaskPage {
   readonly error: string | null;
   readonly observedAt: number;
 }
+
+/** Serialization format offered for a generated OpenAPI document. */
+export type ExplorationOpenApiFormat = 'json' | 'yaml';
+
+/**
+ * One exportable OpenAPI document.
+ *
+ * `content` is the exact text the operator downloads. `byteLength` is the
+ * UTF-8 size of that text, which is what the transport budget is measured in;
+ * it is not the size of the in-memory document graph.
+ */
+export interface ExplorationOpenApiDocument {
+  readonly format: ExplorationOpenApiFormat;
+  readonly contentType: 'application/json' | 'application/yaml';
+  readonly byteLength: number;
+  readonly content: string;
+}
+
+/**
+ * Why generated documents did not travel with the completion.
+ *
+ * Truncating an OpenAPI document would produce a file that lies about the API,
+ * so an oversized spec is omitted whole and called out in the metadata.
+ */
+export interface ExplorationOpenApiOmission {
+  readonly reason: 'too-large';
+  /** Budget for both documents together, in bytes. */
+  readonly limitBytes: number;
+  /** Size both documents would have taken, in bytes. */
+  readonly byteLength: number;
+}
+
+/** What the agent generated, independent of whether content was uploaded. */
+export interface ExplorationOpenApiSummary {
+  readonly version: '3.1.0';
+  /** Distinct method + path operations in the document. */
+  readonly endpointCount: number;
+  /** Endpoints for which at least one request/response schema was inferred. */
+  readonly schemaCount: number;
+  /** Relationships discovered between those endpoints. */
+  readonly relationshipCount: number;
+  /** Captured transactions that survived filtering into the pipeline. */
+  readonly sourceTransactions: number;
+  readonly generatedAt: number;
+  /** Serialized size of each document, even when its content was omitted. */
+  readonly jsonBytes: number;
+  readonly yamlBytes: number;
+  /** Null when both documents travelled with the completion. */
+  readonly omission: ExplorationOpenApiOmission | null;
+}
+
+/**
+ * OpenAPI generation output carried in the completion frame.
+ *
+ * The task id and attempt make the payload self-describing, matching the
+ * report it accompanies. A crawl that observed no API traffic emits no spec at
+ * all rather than an empty document.
+ */
+export interface ExplorationOpenApiSpec {
+  readonly version: 1;
+  readonly taskId: string;
+  readonly attempt: number;
+  readonly summary: ExplorationOpenApiSummary;
+  readonly json: ExplorationOpenApiDocument | null;
+  readonly yaml: ExplorationOpenApiDocument | null;
+}
+
+/**
+ * A spec as stored by the control plane.
+ *
+ * Metadata only; the documents are read from the format-specific endpoints so
+ * a caller that only wants to know whether a download exists never transfers
+ * the whole specification.
+ */
+export interface ExplorationTaskOpenApi {
+  readonly taskId: string;
+  readonly attempt: number;
+  readonly agentId: string;
+  readonly receivedAt: number;
+  readonly summary: ExplorationOpenApiSummary;
+}
+
 
 /**
  * Mirror of a durable lifecycle change.
