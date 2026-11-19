@@ -28,6 +28,7 @@ export function AgentSignInCard({
   const [mode, setMode] = useState<Mode>("signin");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [showPass, setShowPass] = useState("password");
   const [workspaceName, setWorkspaceName] = useState("");
 
   const isSignUp = mode === "signup";
@@ -35,6 +36,10 @@ export function AgentSignInCard({
   const switchMode = () => {
     setMode(isSignUp ? "signin" : "signup");
     onClearError();
+  };
+
+  const toggleShowPass = () => {
+    setShowPass(showPass === "password" ? "text" : "password");
   };
 
   const handleSubmit = async (event: React.FormEvent) => {
@@ -97,16 +102,26 @@ export function AgentSignInCard({
             >
               Password
             </label>
-            <input
-              id="auth-password"
-              type="password"
-              autoComplete={isSignUp ? "new-password" : "current-password"}
-              required
-              minLength={8}
-              value={password}
-              onChange={(event) => setPassword(event.target.value)}
-              className="w-full px-3.5 py-2 rounded-xl bg-zinc-900 border border-zinc-800 text-white text-xs focus:outline-none focus:border-emerald-500 transition-colors"
-            />
+            <div className="relative">
+              <input
+                id="auth-password"
+                type={showPass}
+                autoComplete={isSignUp ? "new-password" : "current-password"}
+                required
+                minLength={8}
+                value={password}
+                onChange={(event) => setPassword(event.target.value)}
+                className="w-full px-3.5 pr-10 py-2 rounded-xl bg-zinc-900 border border-zinc-800 text-white text-xs focus:outline-none focus:border-emerald-500 transition-colors"
+              />
+              <button
+                type="button"
+                onClick={toggleShowPass}
+                aria-label={showPass === "password" ? "Show password" : "Hide password"}
+                className="absolute right-3 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-200 transition-colors cursor-pointer"
+              >
+                <BootstrapIcon name={showPass === "password" ? "eye-slash-fill" : "eye-fill"} size={14} />
+              </button>
+            </div>
             {isSignUp && (
               <p className="mt-1.5 text-[10px] text-zinc-500">At least 8 characters.</p>
             )}

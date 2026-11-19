@@ -1,6 +1,7 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useMemo } from "react";
+import Link from "next/link";
 import type { AgentDevice, AgentStatus, AuthWorkspaceSummary } from "@luxray/shared";
 import { BootstrapIcon } from "@/components/common/BootstrapIcon";
 import { useAgents } from "@/hooks/useAgents";
@@ -102,12 +103,55 @@ function AgentManagementPanel({
   const [copiedToken, setCopiedToken] = useState(false);
   const [copiedCliCommand, setCopiedCliCommand] = useState(false);
 
+  type StatusFilterOption = "ALL" | AgentStatus;
+
+  const [statusFilter, setStatusFilter] = useState<StatusFilterOption>("ALL");
+  const [searchQuery, setSearchQuery] = useState("");
+
+  const getAgentActivityTimestamp = (agent: AgentDevice): number => {
+    return Math.max(
+      agent.lastHeartbeatAt ?? 0,
+      agent.lastConnectedAt ?? 0,
+      agent.registeredAt ?? 0,
+    );
+  };
+
+  const counts = useMemo(() => {
+    return {
+      all: agents.length,
+      connected: agents.filter((a) => a.status === "CONNECTED").length,
+      disconnected: agents.filter((a) => a.status === "DISCONNECTED").length,
+      registered: agents.filter((a) => a.status === "REGISTERED").length,
+      revoked: agents.filter((a) => a.status === "REVOKED").length,
+    };
+  }, [agents]);
+
+  const processedAgents = useMemo(() => {
+    return agents
+      .filter((agent) => {
+        if (statusFilter !== "ALL" && agent.status !== statusFilter) {
+          return false;
+        }
+        if (searchQuery.trim()) {
+          const q = searchQuery.toLowerCase().trim();
+          const matchName = agent.name.toLowerCase().includes(q);
+          const matchId = agent.id.toLowerCase().includes(q);
+          const matchPlatform = `${agent.platform} ${agent.arch}`.toLowerCase().includes(q);
+          if (!matchName && !matchId && !matchPlatform) {
+            return false;
+          }
+        }
+        return true;
+      })
+      .sort((a, b) => getAgentActivityTimestamp(b) - getAgentActivityTimestamp(a));
+  }, [agents, statusFilter, searchQuery]);
+
   const handleConfirmRevoke = async () => {
     if (!agentToRevoke) return;
     try {
       await revokeAgent(agentToRevoke.id);
       setAgentToRevoke(null);
-    } catch {}
+    } catch { }
   };
 
   const handleCreateAgent = async (e: React.FormEvent) => {
@@ -116,7 +160,7 @@ function AgentManagementPanel({
     try {
       await registerAgent(newAgentName.trim());
       setNewAgentName("");
-    } catch {}
+    } catch { }
   };
 
   const copyToClipboard = (text: string, type: "token" | "cli") => {
@@ -325,62 +369,215 @@ function AgentManagementPanel({
             </div>
           </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs font-sans">
-              <thead className="border-b border-zinc-800/80 bg-zinc-900/40 text-zinc-400 font-mono uppercase text-[10px] tracking-wider">
-                <tr>
-                  <th className="py-3 px-4">Device / Name</th>
-                  <th className="py-3 px-4">Platform & Arch</th>
-                  <th className="py-3 px-4">CLI Version</th>
-                  <th className="py-3 px-4">Status</th>
-                  <th className="py-3 px-4">Last Heartbeat</th>
-                  <th className="py-3 px-4 text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-zinc-900">
-                {agents.map((agent) => (
-                  <tr key={agent.id} className="hover:bg-zinc-900/30 transition-colors">
-                    <td className="py-4 px-4">
-                      <div className="flex items-center gap-3">
-                        <div className="w-8 h-8 rounded-xl bg-zinc-900 border border-zinc-800 text-zinc-300 flex items-center justify-center shrink-0">
-                          <BootstrapIcon name="laptop" size={15} />
-                        </div>
-                        <div>
-                          <div className="font-medium text-white">{agent.name}</div>
-                          <div className="text-[11px] font-mono text-zinc-500">{agent.id}</div>
-                        </div>
-                      </div>
-                    </td>
-                    <td className="py-4 px-4 font-mono text-zinc-300">
-                      {agent.platform} ({agent.arch})
-                    </td>
-                    <td className="py-4 px-4 font-mono text-zinc-400">
-                      v{agent.version}
-                    </td>
-                    <td className="py-4 px-4">
-                      {getStatusBadge(agent.status)}
-                    </td>
-                    <td className="py-4 px-4 text-zinc-400 font-mono">
-                      {formatTimestamp(agent.lastHeartbeatAt)}
-                    </td>
-                    <td className="py-4 px-4 text-right">
-                      {agent.status !== "REVOKED" ? (
-                        <button
-                          type="button"
-                          onClick={() => setAgentToRevoke(agent)}
-                          className="px-2.5 py-1.5 rounded-lg border border-rose-500/20 bg-rose-500/10 text-rose-400 hover:bg-rose-500/20 hover:border-rose-500/40 text-[11px] font-medium transition-colors cursor-pointer inline-flex items-center gap-1.5"
-                        >
-                          <BootstrapIcon name="trash" size={11} />
-                          <span>Revoke</span>
-                        </button>
-                      ) : (
-                        <span className="text-zinc-600 font-mono text-[11px]">Inactive</span>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+          <div>
+            {/* Filter and Sort Toolbar */}
+            <div className="p-4 border-b border-zinc-800/80 flex flex-col lg:flex-row lg:items-center justify-between gap-4 bg-zinc-900/30">
+              {/* Status Filter Pills */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setStatusFilter("ALL")}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-mono transition-colors cursor-pointer flex items-center gap-1.5 ${statusFilter === "ALL"
+                      ? "bg-zinc-800 text-white font-medium shadow-sm"
+                      : "text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/40"
+                    }`}
+                >
+                  <span>All</span>
+                  <span className="px-1.5 py-0.2 rounded-md bg-zinc-900 text-[10px] text-zinc-400">
+                    {counts.all}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStatusFilter("CONNECTED")}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-mono transition-colors cursor-pointer flex items-center gap-1.5 ${statusFilter === "CONNECTED"
+                      ? "bg-emerald-500/20 text-emerald-300 font-medium border border-emerald-500/30"
+                      : "text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/40"
+                    }`}
+                >
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                  <span>Connected</span>
+                  <span className="px-1.5 py-0.2 rounded-md bg-zinc-900 text-[10px] text-zinc-400">
+                    {counts.connected}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStatusFilter("DISCONNECTED")}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-mono transition-colors cursor-pointer flex items-center gap-1.5 ${statusFilter === "DISCONNECTED"
+                      ? "bg-zinc-800 text-zinc-200 font-medium border border-zinc-700/60"
+                      : "text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/40"
+                    }`}
+                >
+                  <span className="w-1.5 h-1.5 rounded-full bg-zinc-500" />
+                  <span>Disconnected</span>
+                  <span className="px-1.5 py-0.2 rounded-md bg-zinc-900 text-[10px] text-zinc-400">
+                    {counts.disconnected}
+                  </span>
+                </button>
+                {counts.revoked > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setStatusFilter("REVOKED")}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-mono transition-colors cursor-pointer flex items-center gap-1.5 ${statusFilter === "REVOKED"
+                        ? "bg-rose-500/20 text-rose-300 font-medium border border-rose-500/30"
+                        : "text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/40"
+                      }`}
+                  >
+                    <span className="w-1.5 h-1.5 rounded-full bg-rose-400" />
+                    <span>Revoked</span>
+                    <span className="px-1.5 py-0.2 rounded-md bg-zinc-900 text-[10px] text-zinc-400">
+                      {counts.revoked}
+                    </span>
+                  </button>
+                )}
+              </div>
+
+              {/* Search */}
+              <div className="relative w-full sm:w-auto">
+                <BootstrapIcon
+                  name="search"
+                  size={12}
+                  className="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500 pointer-events-none"
+                />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Search agents..."
+                  className="pl-8 pr-7 py-1.5 rounded-xl bg-zinc-900/80 border border-zinc-800 text-zinc-200 text-xs placeholder:text-zinc-500 focus:outline-none focus:border-emerald-500/60 focus:ring-1 focus:ring-emerald-500/40 w-full sm:w-48 transition-all"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery("")}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-zinc-300 p-0.5 cursor-pointer"
+                    aria-label="Clear search"
+                  >
+                    <BootstrapIcon name="x-lg" size={10} />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* If no agents match filter/search */}
+            {processedAgents.length === 0 ? (
+              <div className="p-12 text-center">
+                <div className="w-10 h-10 rounded-2xl bg-zinc-900 text-zinc-500 flex items-center justify-center mx-auto mb-3 border border-zinc-800">
+                  <BootstrapIcon name="search" size={18} />
+                </div>
+                <h3 className="text-sm font-medium text-zinc-300">No matching agents found</h3>
+                <p className="text-xs text-zinc-500 mt-1 max-w-sm mx-auto">
+                  No agents matched the selected status filter or search criteria.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStatusFilter("ALL");
+                    setSearchQuery("");
+                  }}
+                  className="mt-4 px-3.5 py-2 rounded-xl text-xs text-emerald-400 hover:text-emerald-300 bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/20 transition-colors cursor-pointer"
+                >
+                  Reset filters
+                </button>
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs font-sans">
+                  <thead className="border-b border-zinc-800/80 bg-zinc-900/40 text-zinc-400 font-mono uppercase text-[10px] tracking-wider">
+                    <tr>
+                      <th className="py-3 px-4">Device / Name</th>
+                      <th className="py-3 px-4">Platform & Arch</th>
+                      <th className="py-3 px-4">CLI Version</th>
+                      <th className="py-3 px-4">Status</th>
+                      <th className="py-3 px-4">Last Activity</th>
+                      <th className="py-3 px-4 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-zinc-900">
+                    {processedAgents.map((agent, index) => (
+                      <tr key={agent.id} className="hover:bg-zinc-900/30 transition-colors">
+                        <td className="py-4 px-4">
+                          <div className="flex items-center gap-3">
+                            <div className="w-8 h-8 rounded-xl bg-zinc-900 border border-zinc-800 text-zinc-300 flex items-center justify-center shrink-0">
+                              <BootstrapIcon name="laptop" size={15} />
+                            </div>
+                            <div>
+                              <div className="flex items-center gap-2">
+                                <Link
+                                  href={`/agents/${agent.id}?workspace=${workspaceId}`}
+                                  className="font-medium text-white hover:text-emerald-400 transition-colors cursor-pointer flex items-center gap-1.5 group"
+                                  title="View agent details and telemetry"
+                                >
+                                  <span>{agent.name}</span>
+                                  <BootstrapIcon
+                                    name="box-arrow-up-right"
+                                    size={10}
+                                    className="text-zinc-500 group-hover:text-emerald-400 transition-colors opacity-70 group-hover:opacity-100"
+                                  />
+                                </Link>
+                                {index === 0 && processedAgents.length > 1 && (
+                                  <span className="px-1.5 py-0.5 rounded text-[9px] font-mono font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                                    Most Recent
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[11px] font-mono text-zinc-500">{agent.id}</div>
+                            </div>
+                          </div>
+                        </td>
+                        <td className="py-4 px-4 font-mono text-zinc-300">
+                          {agent.platform} ({agent.arch})
+                        </td>
+                        <td className="py-4 px-4 font-mono text-zinc-400">
+                          v{agent.version}
+                        </td>
+                        <td className="py-4 px-4">
+                          {getStatusBadge(agent.status)}
+                        </td>
+                        <td className="py-4 px-4 font-mono">
+                          <div className="text-zinc-300">
+                            {formatTimestamp(
+                              agent.lastHeartbeatAt ?? agent.lastConnectedAt ?? agent.registeredAt,
+                            )}
+                          </div>
+                          <div className="text-[10px] text-zinc-500">
+                            {agent.lastHeartbeatAt
+                              ? "heartbeat"
+                              : agent.lastConnectedAt
+                                ? "connected"
+                                : "registered"}
+                          </div>
+                        </td>
+                        <td className="py-4 px-4 text-right">
+                          <div className="inline-flex items-center gap-2 justify-end">
+                            <Link
+                              href={`/agents/${agent.id}?workspace=${workspaceId}`}
+                              className="px-2.5 py-1.5 rounded-lg border border-zinc-800 bg-zinc-900/60 text-zinc-300 hover:text-white hover:bg-zinc-800 text-[11px] font-medium transition-colors cursor-pointer inline-flex items-center gap-1.5"
+                            >
+                              <BootstrapIcon name="box-arrow-up-right" size={11} />
+                              <span>Details</span>
+                            </Link>
+                            {agent.status !== "REVOKED" ? (
+                              <button
+                                type="button"
+                                onClick={() => setAgentToRevoke(agent)}
+                                className="px-2.5 py-1.5 rounded-lg border border-rose-500/20 bg-rose-500/10 text-rose-400 hover:bg-rose-500/20 hover:border-rose-500/40 text-[11px] font-medium transition-colors cursor-pointer inline-flex items-center gap-1.5"
+                              >
+                                <BootstrapIcon name="trash" size={11} />
+                                <span>Revoke</span>
+                              </button>
+                            ) : (
+                              <span className="text-zinc-600 font-mono text-[11px]">Inactive</span>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -397,7 +594,7 @@ function AgentManagementPanel({
               <button
                 type="button"
                 onClick={() => setIsRegisterOpen(false)}
-                className="text-zinc-400 hover:text-white"
+                className="text-zinc-400 hover:text-white cursor-pointer"
               >
                 <BootstrapIcon name="x-lg" size={14} />
               </button>
@@ -442,7 +639,6 @@ function AgentManagementPanel({
           </div>
         </div>
       )}
-
       {/* Revocation Confirmation Dialog */}
       {agentToRevoke && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-in fade-in duration-200">
