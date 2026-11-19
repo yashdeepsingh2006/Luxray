@@ -163,11 +163,10 @@ export default function ExplorationTaskPage() {
   });
 
   const backHref = agentQueryParam
-    ? `/agents/${encodeURIComponent(agentQueryParam)}${
-        workspaceQueryParam
-          ? `?workspace=${encodeURIComponent(workspaceQueryParam)}`
-          : ""
-      }`
+    ? `/agents/${encodeURIComponent(agentQueryParam)}${workspaceQueryParam
+      ? `?workspace=${encodeURIComponent(workspaceQueryParam)}`
+      : ""
+    }`
     : "/";
 
   if (!isHydrated) {
@@ -212,9 +211,9 @@ export default function ExplorationTaskPage() {
   // wall clock is not known without an impure read during render.
   const runDurationMs =
     task?.startedAt !== null &&
-    task?.startedAt !== undefined &&
-    task.completedAt !== null &&
-    task.completedAt !== undefined
+      task?.startedAt !== undefined &&
+      task.completedAt !== null &&
+      task.completedAt !== undefined
       ? task.completedAt - task.startedAt
       : null;
 
@@ -347,7 +346,7 @@ export default function ExplorationTaskPage() {
                   </div>
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-3">
-                      <h1 className="text-2xl md:text-3xl font-bold text-white tracking-tight break-words">
+                      <h1 className="text-2xl md:text-3xl font-bold text-white tracking-tight wrap-break-word">
                         {task.name}
                       </h1>
                       <ExplorationStatusBadge status={task.explorationStatus} />
@@ -375,11 +374,10 @@ export default function ExplorationTaskPage() {
                     <div className="mt-3 flex flex-wrap items-center gap-2 text-[11px] font-mono">
                       {task.assignedAgentId ? (
                         <Link
-                          href={`/agents/${encodeURIComponent(task.assignedAgentId)}${
-                            activeWorkspaceId
+                          href={`/agents/${encodeURIComponent(task.assignedAgentId)}${activeWorkspaceId
                               ? `?workspace=${encodeURIComponent(activeWorkspaceId)}`
                               : ""
-                          }`}
+                            }`}
                           className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-zinc-900 border border-zinc-800 text-zinc-300 hover:text-emerald-400 hover:border-zinc-700 transition-colors"
                         >
                           <BootstrapIcon name="laptop" size={11} />
@@ -477,7 +475,7 @@ export default function ExplorationTaskPage() {
                   <div className="font-semibold text-rose-200 mb-1">
                     Last reported error
                   </div>
-                  <div className="whitespace-pre-wrap break-words">
+                  <div className="whitespace-pre-wrap wrap-break-word">
                     {task.lastError}
                   </div>
                 </div>
