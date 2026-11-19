@@ -6,18 +6,24 @@
  * is preserved per key instead, which is all the protocol needs:
  *
  * - commands are keyed by agent, so one agent's offers arrive in order;
- * - reports are keyed by task, so one task's ack/progress/complete arrive in
- *   order even when several agents report concurrently;
+ * - reports are keyed by task, so one task's pages, ack, progress and completion
+ *   arrive in order even when several agents report concurrently;
  * - results are keyed by task, for the same reason.
  */
 export const STREAM_TOPICS = {
   /** Server to agent: offers, control frames, lease renewals, nacks. */
   commands: 'luxray.agent.commands',
-  /** Agent to server: acks, progress, checkpoints, completion, failure. */
+  /**
+   * Agent to server: page observations and acks/progress/checkpoints/completion.
+   *
+   * Pages share this topic with commands on purpose. Keyed by task, they land in
+   * one partition, so the control plane applies every page before the report
+   * that closes the same attempt. A `report` record always follows this order.
+   */
   reports: 'luxray.agent.reports',
   /** Server to subscribers: durable lifecycle events, mirrored for consumers. */
   events: 'luxray.tasks.events',
-  /** Agent to server: page observations as they happen. */
+  /** Server to subscribers: page observations, mirrored after they persist. */
   results: 'luxray.crawl.results',
 } as const;
 

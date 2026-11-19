@@ -6,11 +6,13 @@ import type {
   ExplorationTaskEventType,
   ExplorationTaskPage,
   ExplorationTaskProgress,
+  ExplorationTaskReport,
 } from '@luxray/shared';
 import { ExplorationTaskEntity } from '../domain/exploration-task.entity';
 import type {
   AppendCheckpointInput,
   AppendCheckpointResult,
+  AppendPagesInput,
   CreateTaskInput,
   ExplorationTaskRepository,
   NewTaskEvent,
@@ -18,7 +20,9 @@ import type {
   TaskListQuery,
   TaskPage,
   TaskTransitionInput,
+  TransitionReportInput,
 } from '../domain/task.repository';
+import { TaskReportConflictError } from '../domain/task.repository';
 
 import {
   ACTIVE_EXPLORATION_STATUSES,
@@ -38,7 +42,8 @@ export class InMemoryTaskRepository implements ExplorationTaskRepository {
   private readonly idempotency = new Map<string, string>();
   private readonly events = new Map<string, ExplorationTaskEvent[]>();
   private readonly checkpoints = new Map<string, ExplorationTaskCheckpoint[]>();
-  private readonly pages = new Map<string, ExplorationTaskPage[]>();
+  private readonly pages = new Map<string, StoredPage[]>();
+  private readonly reports = new Map<string, ExplorationTaskReport>();
 
   public async create(
     input: CreateTaskInput,
@@ -118,6 +123,17 @@ export class InMemoryTaskRepository implements ExplorationTaskRepository {
       ) {
         return null;
       }
+    }
+
+    if (input.expectAttempt !== undefined && task.attempts !== input.expectAttempt) {
+      return null;
+    }
+
+    // Mirrors the SQL transaction: the guarded transition and the report either
+    // both apply or neither does. A conflicting report throws before any state
+    // is mutated, so the caller can still answer with a conflict.
+    if (input.report) {
+      this.insertReport(task, input.report);
     }
 
     task.explorationStatus = input.to;
@@ -305,34 +321,42 @@ export class InMemoryTaskRepository implements ExplorationTaskRepository {
     if (!task || task.workspaceId !== workspaceId) return [];
     return [...(this.pages.get(taskId) ?? [])]
       .sort((a, b) => a.sequence - b.sequence)
-      .slice(0, limit);
+      .slice(0, limit)
+      // The fingerprint is internal bookkeeping; the SQL adapter does not select
+      // it either, so the two adapters return the same shape.
+      .map(({ fingerprint: _fingerprint, ...page }) => page);
   }
 
-  public async appendPages(
-    workspaceId: string,
-    taskId: string,
-    incoming: readonly CrawlPageResult[],
-  ): Promise<number> {
-    if (incoming.length === 0) return 0;
+  public async appendPages(input: AppendPagesInput): Promise<number> {
+    const { workspaceId, taskId, agentId, pages } = input;
+    if (pages.length === 0) return 0;
+
     const task = this.tasks.get(taskId);
-    if (!task || task.workspaceId !== workspaceId) return 0;
+    if (!task || task.workspaceId !== workspaceId || task.assignedAgentId !== agentId) {
+      return 0;
+    }
+    if (!ACTIVE_EXPLORATION_STATUSES.includes(task.explorationStatus)) return 0;
 
     const stored = this.pages.get(taskId) ?? [];
-    // The URL is the idempotency key, matching the Postgres primary key: a
-    // URL is observed at most once per task, while the sequence restarts when a
-    // crashed browser retries and re-observes pages that already exist.
-    const seen = new Set(stored.map((page) => page.url));
-    let inserted = 0;
-    for (const page of incoming) {
-      if (seen.has(page.url)) continue;
-      seen.add(page.url);
-      stored.push({
+    // The URL is the idempotency key, matching the Postgres primary key. A page
+    // from a superseded attempt is rejected above; a page from the current
+    // attempt overwrites its earlier observation, matching the SQL upsert.
+    const byUrl = new Map(stored.map((page) => [page.url, page]));
+    let written = 0;
+    for (const page of pages) {
+      if (page.attempt !== task.attempts) continue;
+      const previous = byUrl.get(page.url);
+      // A redelivered record writing identical values is a no-op, matching the
+      // SQL upsert's DISTINCT guard.
+      if (previous && sameObservation(previous, page)) continue;
+      byUrl.set(page.url, {
         taskId,
         sequence: page.sequence,
         url: page.url,
         depth: page.depth,
         httpStatus: page.httpStatus,
         title: page.title,
+        fingerprint: page.fingerprint,
         duplicateOf: page.duplicateOf,
         linksFound: page.linksFound,
         transactions: page.transactions,
@@ -341,10 +365,30 @@ export class InMemoryTaskRepository implements ExplorationTaskRepository {
         error: page.error,
         observedAt: page.observedAt,
       });
-      inserted += 1;
+      written += 1;
     }
-    this.pages.set(taskId, stored);
-    return inserted;
+    this.pages.set(taskId, [...byUrl.values()]);
+    return written;
+  }
+
+  public async findReport(
+    workspaceId: string,
+    taskId: string,
+    attempt?: number,
+  ): Promise<ExplorationTaskReport | null> {
+    const task = this.tasks.get(taskId);
+    if (!task || task.workspaceId !== workspaceId) return null;
+
+    if (attempt !== undefined) {
+      return this.reports.get(this.reportKey(taskId, attempt)) ?? null;
+    }
+
+    let latest: ExplorationTaskReport | null = null;
+    for (const report of this.reports.values()) {
+      if (report.taskId !== taskId) continue;
+      if (latest === null || report.attempt > latest.attempt) latest = report;
+    }
+    return latest;
   }
 
   public async clear(): Promise<void> {
@@ -353,6 +397,37 @@ export class InMemoryTaskRepository implements ExplorationTaskRepository {
     this.events.clear();
     this.checkpoints.clear();
     this.pages.clear();
+    this.reports.clear();
+  }
+
+  private reportKey(taskId: string, attempt: number): string {
+    return `${taskId}:${attempt}`;
+  }
+
+  private insertReport(task: ExplorationTaskEntity, report: TransitionReportInput): void {
+    const key = this.reportKey(task.id, report.attempt);
+    const existing = this.reports.get(key);
+    if (existing) {
+      if (
+        existing.pageDigest !== report.pageDigest ||
+        existing.pageCount !== report.pageCount
+      ) {
+        throw new TaskReportConflictError(
+          `A different exploration report is already stored for attempt ${report.attempt}.`,
+        );
+      }
+      return;
+    }
+
+    this.reports.set(key, {
+      taskId: task.id,
+      attempt: report.attempt,
+      agentId: report.agentId,
+      receivedAt: report.receivedAt,
+      pageCount: report.pageCount,
+      pageDigest: report.pageDigest,
+      report: report.report,
+    });
   }
 
   private indexKey(workspaceId: string, key: string): string {
@@ -395,4 +470,33 @@ export class InMemoryTaskRepository implements ExplorationTaskRepository {
     if (patch.incrementAttempts) task.attempts += 1;
     task.updatedAt = at;
   }
+}
+
+/**
+ * Internal page shape: the public row plus the fingerprint only the database
+ * keeps. The fingerprint is compared on redelivery, exactly as the SQL upsert
+ * does, but never leaves the repository.
+ */
+type StoredPage = ExplorationTaskPage & { readonly fingerprint: string };
+
+/**
+ * Compares the observable fields of a stored page with an incoming one.
+ * `received_at` is server bookkeeping and is deliberately not compared, so a
+ * redelivery of the same Kafka record is recognised as a no-op.
+ */
+function sameObservation(stored: StoredPage, page: CrawlPageResult): boolean {
+  return (
+    stored.sequence === page.sequence &&
+    stored.depth === page.depth &&
+    stored.httpStatus === page.httpStatus &&
+    stored.title === page.title &&
+    stored.fingerprint === page.fingerprint &&
+    stored.duplicateOf === page.duplicateOf &&
+    stored.linksFound === page.linksFound &&
+    stored.transactions === page.transactions &&
+    stored.durationMs === page.durationMs &&
+    stored.authRequired === page.authRequired &&
+    stored.error === page.error &&
+    stored.observedAt === page.observedAt
+  );
 }

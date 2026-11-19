@@ -2,13 +2,13 @@ import { Injectable } from '@nestjs/common';
 import * as crypto from 'node:crypto';
 import type { PoolClient } from 'pg';
 import type {
-  CrawlPageResult,
   ExplorationTaskCheckpoint,
   ExplorationTaskEvent,
   ExplorationTaskEventType,
   ExplorationJobType,
   ExplorationTaskPage,
   ExplorationTaskProgress,
+  ExplorationTaskReport,
   ExplorationTaskScope,
   ExplorationTaskStatus,
   TaskProcessingStatus,
@@ -18,12 +18,14 @@ import type {
   ExplorationTaskCheckpointRow,
   ExplorationTaskEventRow,
   ExplorationTaskPageRow,
+  ExplorationTaskReportRow,
   ExplorationTaskRow,
 } from '../../../database/migrations';
 import { ExplorationTaskEntity } from '../domain/exploration-task.entity';
 import type {
   AppendCheckpointInput,
   AppendCheckpointResult,
+  AppendPagesInput,
   CreateTaskInput,
   ExplorationTaskRepository,
   NewTaskEvent,
@@ -32,6 +34,7 @@ import type {
   TaskPage,
   TaskTransitionInput,
 } from '../domain/task.repository';
+import { TaskReportConflictError } from '../domain/task.repository';
 import { ACTIVE_EXPLORATION_STATUSES, CHECKPOINTABLE_EXPLORATION_STATUSES } from '../domain/task-status';
 
 const TASK_COLUMNS = `
@@ -49,6 +52,10 @@ const EVENT_COLUMNS = `
 
 const CHECKPOINT_COLUMNS = `
   id, task_id, sequence, label, state, created_at
+`;
+
+const REPORT_COLUMNS = `
+  task_id, attempt, workspace_id, agent_id, report, page_count, page_digest, received_at
 `;
 
 function toEntity(row: ExplorationTaskRow): ExplorationTaskEntity {
@@ -125,6 +132,18 @@ function toPage(row: ExplorationTaskPageRow): ExplorationTaskPage {
     authRequired: row.auth_required,
     error: row.error,
     observedAt: Number(row.observed_at),
+  };
+}
+
+function toStoredReport(row: ExplorationTaskReportRow): ExplorationTaskReport {
+  return {
+    taskId: row.task_id,
+    attempt: Number(row.attempt),
+    agentId: row.agent_id,
+    receivedAt: Number(row.received_at),
+    pageCount: Number(row.page_count),
+    pageDigest: row.page_digest,
+    report: row.report,
   };
 }
 
@@ -362,6 +381,9 @@ export class PostgresTaskRepository implements ExplorationTaskRepository {
         where += ` AND lease_id = ${push(input.expectLease.leaseId)}`;
         where += ` AND lease_expires_at = ${push(input.expectLease.expiresAt)}`;
       }
+      if (input.expectAttempt !== undefined) {
+        where += ` AND attempts = ${push(input.expectAttempt)}`;
+      }
 
       const result = await client.query<ExplorationTaskRow>(
         `UPDATE exploration_tasks
@@ -374,9 +396,60 @@ export class PostgresTaskRepository implements ExplorationTaskRepository {
       const row = result.rows[0];
       if (!row) return null;
 
+      // The report commits with the transition or not at all. A conflicting
+      // report for the same attempt aborts the whole transaction, including the
+      // status change, so the task cannot be completed while carrying a second,
+      // contradictory account of the run.
+      if (input.report) {
+        await this.insertReport(client, workspaceId, id, input.report);
+      }
+
       await insertEvent(client, id, input.event);
       return toEntity(row);
     });
+  }
+
+  private async insertReport(
+    client: PoolClient,
+    workspaceId: string,
+    taskId: string,
+    report: NonNullable<TaskTransitionInput['report']>,
+  ): Promise<void> {
+    const existing = await client.query<ExplorationTaskReportRow>(
+      `SELECT ${REPORT_COLUMNS}
+         FROM exploration_task_reports
+        WHERE task_id = $1 AND attempt = $2`,
+      [taskId, report.attempt],
+    );
+
+    const stored = existing.rows[0];
+    if (stored) {
+      if (
+        stored.page_digest !== report.pageDigest ||
+        Number(stored.page_count) !== report.pageCount
+      ) {
+        throw new TaskReportConflictError(
+          `A different exploration report is already stored for attempt ${report.attempt}.`,
+        );
+      }
+      return;
+    }
+
+    await client.query(
+      `INSERT INTO exploration_task_reports
+         (task_id, attempt, workspace_id, agent_id, report, page_count, page_digest, received_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      [
+        taskId,
+        report.attempt,
+        workspaceId,
+        report.agentId,
+        JSON.stringify(report.report),
+        report.pageCount,
+        report.pageDigest,
+        report.receivedAt,
+      ],
+    );
   }
 
   public async transitionProcessing(
@@ -624,18 +697,16 @@ export class PostgresTaskRepository implements ExplorationTaskRepository {
     return result.rows.map(toCheckpoint);
   }
 
-  public async appendPages(
-    workspaceId: string,
-    taskId: string,
-    pages: readonly CrawlPageResult[],
-  ): Promise<number> {
+  public async appendPages(input: AppendPagesInput): Promise<number> {
+    const { workspaceId, taskId, agentId, pages } = input;
     if (pages.length === 0) return 0;
 
-    // One insert per page: results arrive one at a time from the crawl, and the
-    // EXISTS clause makes the task row itself the authority for both the task
-    // and the workspace. A record naming a real task with the wrong workspace
-    // therefore stores nothing instead of creating an inconsistent row.
-    let inserted = 0;
+    // One statement per page: results arrive one at a time from the crawl. The
+    // EXISTS clause makes the task row the authority for the workspace, the
+    // current agent, the current attempt and an active status, so a record from
+    // a superseded execution stores nothing even when Kafka delivers it late.
+    // The upsert lets a retried run supersede a page it observed before.
+    let written = 0;
     for (const page of pages) {
       const result = await this.db.query(
         `INSERT INTO exploration_task_pages
@@ -645,9 +716,55 @@ export class PostgresTaskRepository implements ExplorationTaskRepository {
          SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15
           WHERE EXISTS (
             SELECT 1 FROM exploration_tasks t
-             WHERE t.id = $1 AND t.workspace_id = $2
+             WHERE t.id = $1
+               AND t.workspace_id = $2
+               AND t.assigned_agent_id = $16
+               AND t.attempts = $17
+               AND t.exploration_status = ANY($18::text[])
           )
-         ON CONFLICT (task_id, url) DO NOTHING`,
+         ON CONFLICT (task_id, url) DO UPDATE
+            SET sequence     = EXCLUDED.sequence,
+                depth        = EXCLUDED.depth,
+                http_status  = EXCLUDED.http_status,
+                title        = EXCLUDED.title,
+                fingerprint  = EXCLUDED.fingerprint,
+                duplicate_of = EXCLUDED.duplicate_of,
+                links_found  = EXCLUDED.links_found,
+                transactions = EXCLUDED.transactions,
+                duration_ms  = EXCLUDED.duration_ms,
+                auth_required = EXCLUDED.auth_required,
+                error        = EXCLUDED.error,
+                observed_at  = EXCLUDED.observed_at,
+                received_at  = (extract(epoch FROM now()) * 1000)::bigint
+          -- A redelivered record writing identical values is a no-op, so the
+          -- caller can tell a duplicate from a genuinely updated observation.
+          WHERE ROW(
+                  exploration_task_pages.sequence,
+                  exploration_task_pages.depth,
+                  exploration_task_pages.http_status,
+                  exploration_task_pages.title,
+                  exploration_task_pages.fingerprint,
+                  exploration_task_pages.duplicate_of,
+                  exploration_task_pages.links_found,
+                  exploration_task_pages.transactions,
+                  exploration_task_pages.duration_ms,
+                  exploration_task_pages.auth_required,
+                  exploration_task_pages.error,
+                  exploration_task_pages.observed_at
+                ) IS DISTINCT FROM ROW(
+                  EXCLUDED.sequence,
+                  EXCLUDED.depth,
+                  EXCLUDED.http_status,
+                  EXCLUDED.title,
+                  EXCLUDED.fingerprint,
+                  EXCLUDED.duplicate_of,
+                  EXCLUDED.links_found,
+                  EXCLUDED.transactions,
+                  EXCLUDED.duration_ms,
+                  EXCLUDED.auth_required,
+                  EXCLUDED.error,
+                  EXCLUDED.observed_at
+                )`,
         [
           taskId,
           workspaceId,
@@ -664,11 +781,14 @@ export class PostgresTaskRepository implements ExplorationTaskRepository {
           page.authRequired,
           page.error,
           page.observedAt,
+          agentId,
+          page.attempt,
+          [...ACTIVE_EXPLORATION_STATUSES],
         ],
       );
-      inserted += result.rowCount ?? 0;
+      written += result.rowCount ?? 0;
     }
-    return inserted;
+    return written;
   }
 
   public async listPages(
@@ -687,6 +807,35 @@ export class PostgresTaskRepository implements ExplorationTaskRepository {
       [workspaceId, taskId, limit],
     );
     return result.rows.map(toPage);
+  }
+
+  public async findReport(
+    workspaceId: string,
+    taskId: string,
+    attempt?: number,
+  ): Promise<ExplorationTaskReport | null> {
+    // The workspace predicate lives on the report row itself (denormalized at
+    // insert time), so a caller from one workspace cannot read another's report
+    // even if it guesses the task id.
+    const result =
+      attempt === undefined
+        ? await this.db.query<ExplorationTaskReportRow>(
+            `SELECT ${REPORT_COLUMNS}
+               FROM exploration_task_reports
+              WHERE workspace_id = $1 AND task_id = $2
+              ORDER BY attempt DESC
+              LIMIT 1`,
+            [workspaceId, taskId],
+          )
+        : await this.db.query<ExplorationTaskReportRow>(
+            `SELECT ${REPORT_COLUMNS}
+               FROM exploration_task_reports
+              WHERE workspace_id = $1 AND task_id = $2 AND attempt = $3`,
+            [workspaceId, taskId, attempt],
+          );
+
+    const row = result.rows[0];
+    return row ? toStoredReport(row) : null;
   }
 
   public async findExpiredLeases(

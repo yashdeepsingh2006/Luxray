@@ -26,8 +26,9 @@ const SESSION_EVENT = "luxray:session-changed";
  * can display it: a wrong value is otherwise only visible as a generic
  * "sign-in failed" message.
  */
-export const DASHBOARD_API_URL =
-  process.env.NEXT_PUBLIC_API_URL || "http://localhost:4000";
+import { DASHBOARD_API_URL } from "./api-url";
+
+export { DASHBOARD_API_URL };
 
 const API_URL = DASHBOARD_API_URL;
 

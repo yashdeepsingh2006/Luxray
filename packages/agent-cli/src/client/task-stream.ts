@@ -168,7 +168,12 @@ export class TaskStream {
     return true;
   }
 
-  /** Streams one observed page while the crawl is still running. */
+  /**
+   * Streams one observed page while the crawl is still running.
+   *
+   * Pages share the topic with reports and are keyed by task, so the completion
+   * that follows them lands in the same partition and can never overtake them.
+   */
   public publishPage(page: CrawlPageResult): boolean {
     if (!this.connected) return false;
 
@@ -182,7 +187,7 @@ export class TaskStream {
     };
 
     void this.publisher
-      .publish(STREAM_TOPICS.results, page.taskId, encodeEnvelope(envelope))
+      .publish(STREAM_TOPICS.reports, page.taskId, encodeEnvelope(envelope))
       .catch((error: unknown) => {
         this.logger.warn(
           `Could not publish page ${page.sequence} of task ${page.taskId}: ${(error as Error).message}`,

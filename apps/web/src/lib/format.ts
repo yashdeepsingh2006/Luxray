@@ -1,0 +1,52 @@
+/**
+ * Small display formatters shared by the task views.
+ *
+ * Kept free of React so they can be unit-tested and reused outside components.
+ */
+
+/** Absolute timestamp with a stable, locale-readable shape. */
+export function formatDateTime(timestamp: number | null | undefined): string {
+  if (timestamp === null || timestamp === undefined) return "—";
+  return new Date(timestamp).toLocaleString();
+}
+
+/** Short relative age, falling back to an absolute date after a week. */
+export function formatRelativeTime(
+  timestamp: number | null | undefined,
+  now: number = Date.now(),
+): string {
+  if (timestamp === null || timestamp === undefined) return "—";
+
+  const deltaSeconds = Math.round((now - timestamp) / 1000);
+  if (deltaSeconds < 0) return formatDateTime(timestamp);
+  if (deltaSeconds < 10) return "just now";
+  if (deltaSeconds < 60) return `${deltaSeconds}s ago`;
+  if (deltaSeconds < 3_600) return `${Math.floor(deltaSeconds / 60)}m ago`;
+  if (deltaSeconds < 86_400) return `${Math.floor(deltaSeconds / 3_600)}h ago`;
+  if (deltaSeconds < 604_800) return `${Math.floor(deltaSeconds / 86_400)}d ago`;
+  return formatDateTime(timestamp);
+}
+
+/** Human duration: `840ms`, `3.4s`, `2m 14s`. */
+export function formatDuration(durationMs: number | null | undefined): string {
+  if (durationMs === null || durationMs === undefined) return "—";
+  if (!Number.isFinite(durationMs) || durationMs < 0) return "—";
+
+  if (durationMs < 1_000) return `${Math.round(durationMs)}ms`;
+
+  const totalSeconds = durationMs / 1_000;
+  if (totalSeconds < 60) return `${totalSeconds.toFixed(1)}s`;
+
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = Math.round(totalSeconds % 60);
+  if (minutes < 60) return `${minutes}m ${seconds}s`;
+
+  const hours = Math.floor(minutes / 60);
+  return `${hours}h ${minutes % 60}m`;
+}
+
+/** Counts are read at a glance, so use grouping separators. */
+export function formatCount(value: number | null | undefined): string {
+  if (value === null || value === undefined) return "—";
+  return value.toLocaleString();
+}

@@ -5,6 +5,7 @@ import type {
   AgentTaskClientMessage,
   AgentTaskNackMessage,
   AgentTaskOfferMessage,
+  ExplorationReport,
   ExplorationTask,
 } from '@luxray/shared';
 import { TaskExecutor, type TaskExecutorOptions } from '../dist/execution/task-executor.js';
@@ -90,6 +91,41 @@ function messagesOfType<T extends AgentTaskClientMessage['type']>(
   );
 }
 
+function makeReport(task: ExplorationTask): ExplorationReport {
+  return {
+    version: 1,
+    taskId: task.id,
+    attempt: task.attempts,
+    outcome: 'completed',
+    startUrl: task.startUrl,
+    startedAt: NOW,
+    finishedAt: NOW + 1_000,
+    durationMs: 1_000,
+    truncatedByLimit: false,
+    limits: {
+      maxPages: 25,
+      maxDepth: 2,
+      pageTimeoutMs: 20_000,
+      settleTimeoutMs: 3_000,
+      maxDurationMs: 480_000,
+      checkpointEveryPages: 5,
+    },
+    totals: {
+      pagesVisited: 5,
+      pagesFailed: 0,
+      duplicatePages: 0,
+      authRequiredPages: 0,
+      transactionsCaptured: 17,
+      linksDiscovered: 4,
+      frontierRemaining: 0,
+    },
+    authentication: null,
+    pageCount: 5,
+    pageDigest: `sha256:${'a'.repeat(64)}`,
+    artifactDir: '/tmp/run',
+  };
+}
+
 async function waitFor(predicate: () => boolean, timeoutMs = 3_000): Promise<void> {
   const startedAt = Date.now();
   while (!predicate()) {
@@ -120,6 +156,8 @@ describe('TaskExecutor', () => {
     assert.ok(complete);
     assert.equal(complete.summary?.steps, 3);
     assert.equal(complete.summary?.completedSteps, 3);
+    // A TEST job has no exploration report to attach.
+    assert.equal(complete.report, undefined);
 
     const percents = messagesOfType(sent, 'task.progress').map((message) => message.percent);
     assert.deepEqual(
@@ -249,7 +287,10 @@ describe('TaskExecutor', () => {
         seen.push({ taskId: task.id, startUrl: task.startUrl });
         execution.reportProgress(42, 'page 1/5');
         execution.checkpoint('pages:5', { pagesVisited: 5 });
-        return { pagesVisited: 5, transactionsCaptured: 17, artifactDir: '/tmp/run' };
+        return {
+          summary: { pagesVisited: 5, transactionsCaptured: 17, artifactDir: '/tmp/run' },
+          report: makeReport(task),
+        };
       },
     });
 
@@ -268,6 +309,10 @@ describe('TaskExecutor', () => {
     assert.equal(complete.summary?.['jobType'], 'EXPLORATION');
     assert.equal(complete.summary?.['pagesVisited'], 5);
     assert.equal(complete.summary?.['transactionsCaptured'], 17);
+    // The report travels inside the completion, not as a separate frame.
+    assert.equal(complete.report?.taskId, 'task_1');
+    assert.equal(complete.report?.attempt, 1);
+    assert.equal(complete.report?.outcome, 'completed');
 
     const progress = messagesOfType(sent, 'task.progress');
     assert.ok(progress.some((message) => message.percent === 42));

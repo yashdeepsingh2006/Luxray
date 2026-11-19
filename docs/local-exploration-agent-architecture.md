@@ -119,6 +119,21 @@ By delegating the browser execution plane to a lightweight, user-owned local age
 > Postgres remains the authority: every report is re-validated against the leased
 > task row. Batched observation ingestion over HTTP/2 is still not implemented;
 > run artifacts stay on the machine that crawled.
+>
+> Page observations and agent reports share `luxray.agent.reports`. Both are
+> keyed by `taskId`, so one task's pages and the completion that closes the same
+> attempt stay in a single partition order, and the control plane applies every
+> page before the report. `luxray.crawl.results` is now a server-side mirror,
+> published only after PostgreSQL accepted the page, so downstream consumers
+> never see an observation the control plane failed to store.
+>
+> An exploration completion carries a structured `report` (attempt, timings,
+> limits, totals, authentication summary, `pageCount`, `pageDigest`, artifact
+> directory). It is written in the same transaction as the `COMPLETED`
+> transition, so the two cannot disagree. `pageDigest` identifies the streamed,
+> deduplicated page set without shipping it inside the completion frame, which
+> keeps the record well under Kafka's 1 MB limit. See
+> `GET /v1/workspaces/:ws/tasks/:id/report`.
 
 To eliminate Head-of-Line (HoL) blocking on large response bodies and ensure reliable heartbeats:
 - **Tier 1 (Signaling & Control)**: Low-latency JSON over persistent outbound WebSocket (`wss://api.luxray.dev/v1/agent/socket`).

@@ -641,7 +641,12 @@ S3-compatible storage should hold large artifacts and payloads.
 Kafka was originally ruled out. That decision was revised: Kafka now carries
 agent commands, reports, page results and lifecycle events, while PostgreSQL
 remains the source of truth for task state and leases. The transport is never the
-authority, so the queue is still not the only record of a task.
+authority, so the queue is still not the only record of a task. Page observations
+share the report topic with acks/completions and are keyed by task, so a task's
+pages always precede the report that closes the same attempt. The structured
+exploration report (totals, limits, authentication summary, page count and
+digest) is written in the same transaction as the `COMPLETED` transition, so the
+status and its evidence cannot disagree.
 
 Prisma was proposed, but must be evaluated against the actual existing repository and persistence decisions.
 

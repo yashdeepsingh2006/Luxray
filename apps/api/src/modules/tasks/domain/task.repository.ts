@@ -1,10 +1,12 @@
 import type {
   CrawlPageResult,
+  ExplorationReport,
   ExplorationTaskCheckpoint,
   ExplorationTaskEvent,
   ExplorationTaskEventType,
   ExplorationTaskPage,
   ExplorationTaskProgress,
+  ExplorationTaskReport,
   ExplorationTaskStatus,
   TaskProcessingStatus,
 } from '@luxray/shared';
@@ -50,13 +52,45 @@ export interface TaskTransitionPatch {
  * requires the stored lease token and expiry to match — that is how lease
  * reclamation avoids stealing a lease that was renewed in the meantime.
  */
+/**
+ * Structured outcome applied together with the COMPLETED transition.
+ *
+ * It is part of the transition input rather than a separate write so the task
+ * can never be marked complete without its report, and a report can never be
+ * stored for a task that stayed running.
+ */
+export interface TransitionReportInput {
+  readonly attempt: number;
+  readonly agentId: string;
+  readonly pageCount: number;
+  readonly pageDigest: string;
+  readonly report: ExplorationReport;
+  readonly receivedAt: number;
+}
+
+/**
+ * Raised inside a transition transaction when a report for the same attempt is
+ * already stored with different content. It aborts the whole transaction, which
+ * is why it is an error rather than a nullable result.
+ */
+export class TaskReportConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'TaskReportConflictError';
+  }
+}
+
 export interface TaskTransitionInput {
   readonly to: ExplorationTaskStatus;
   readonly from: readonly ExplorationTaskStatus[];
   readonly at: number;
   readonly expectLease?: { readonly leaseId: string; readonly expiresAt: number };
+  /** Additional fence: the stored attempt must still be this value. */
+  readonly expectAttempt?: number;
   readonly patch?: TaskTransitionPatch;
   readonly event: NewTaskEvent;
+  /** Written in the same transaction, after the guarded UPDATE succeeds. */
+  readonly report?: TransitionReportInput;
 }
 
 export interface ProcessingTransitionInput {
@@ -108,6 +142,20 @@ export interface AppendCheckpointInput {
 export interface AppendCheckpointResult {
   readonly task: ExplorationTaskEntity;
   readonly checkpoint: ExplorationTaskCheckpoint;
+}
+
+/**
+ * Page observations streamed by the agent.
+ *
+ * The observations carry the attempt that produced them, and the adapter only
+ * accepts them while that attempt is the task's current one. This is what makes
+ * a page from a fenced execution harmless even if Kafka delivers it late.
+ */
+export interface AppendPagesInput {
+  readonly workspaceId: string;
+  readonly taskId: string;
+  readonly agentId: string;
+  readonly pages: readonly CrawlPageResult[];
 }
 
 export interface ExplorationTaskRepository {
@@ -209,21 +257,30 @@ export interface ExplorationTaskRepository {
    *
    * Idempotent on `(taskId, url)`: Kafka delivers at least once, and a
    * redelivered page must not become a second row. The sequence is display
-   * order only, because a retried browser restarts numbering at one. Returns
-   * the number of new rows; zero means every page was already stored or the
-   * task is gone.
+   * order only, because a retried browser restarts numbering at one.
+   *
+   * Only pages from the task's current agent and current attempt are accepted,
+   * and only while the task is executing. A page that arrives after completion
+   * is ignored rather than mutating a finished run. Returns the number of rows
+   * written/updated; zero means the write was fenced or the task is gone.
    */
-  appendPages(
-    workspaceId: string,
-    taskId: string,
-    pages: readonly CrawlPageResult[],
-  ): Promise<number>;
+  appendPages(input: AppendPagesInput): Promise<number>;
 
   listPages(
     workspaceId: string,
     taskId: string,
     limit: number,
   ): Promise<readonly ExplorationTaskPage[]>;
+
+  /**
+   * The structured report stored for one attempt, or the latest report when no
+   * attempt is named. Null for TEST tasks and for runs that never completed.
+   */
+  findReport(
+    workspaceId: string,
+    taskId: string,
+    attempt?: number,
+  ): Promise<ExplorationTaskReport | null>;
 
   /** Candidates whose lease has expired. Policy lives in the service. */
   findExpiredLeases(now: number, limit: number): Promise<readonly ExplorationTaskEntity[]>;

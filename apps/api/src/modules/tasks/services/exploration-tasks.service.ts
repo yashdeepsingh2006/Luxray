@@ -12,11 +12,16 @@ import * as crypto from 'node:crypto';
 import type {
   CrawlPageResult,
   ExplorationJobType,
+  ExplorationReport,
+  ExplorationReportAuthentication,
+  ExplorationReportLimits,
+  ExplorationReportTotals,
   ExplorationTask,
   ExplorationTaskCheckpoint,
   ExplorationTaskEvent,
   ExplorationTaskPage,
   ExplorationTaskProgress,
+  ExplorationTaskReport,
   ExplorationTaskScope,
   ExplorationTaskStatus,
   ListExplorationTasksResponse,
@@ -26,8 +31,15 @@ import type {
 import { CONFIG, type AppConfig } from '../../../config/app-config';
 import { AGENT_REPOSITORY, type AgentRepository } from '../../agents/domain/agent.repository';
 import { ExplorationTaskEntity } from '../domain/exploration-task.entity';
-import type { TaskCursor } from '../domain/task.repository';
-import { TASK_REPOSITORY, type ExplorationTaskRepository } from '../domain/task.repository';
+import type {
+  TaskCursor,
+  TransitionReportInput,
+} from '../domain/task.repository';
+import {
+  TASK_REPOSITORY,
+  TaskReportConflictError,
+  type ExplorationTaskRepository,
+} from '../domain/task.repository';
 import {
   canTransitionExploration,
   canTransitionProcessing,
@@ -42,6 +54,9 @@ const MAX_IDEMPOTENCY_KEY_LENGTH = 200;
 const MAX_SCOPE_BYTES = 16 * 1024;
 const MAX_CHECKPOINT_BYTES = 256 * 1024;
 const MAX_SUMMARY_BYTES = 16 * 1024;
+/** A report is metadata only; anything larger is a bug, not a big crawl. */
+const MAX_REPORT_BYTES = 64 * 1024;
+const MAX_REPORT_PAGES = 10_000;
 const MAX_PROGRESS_MESSAGE_LENGTH = 500;
 const MAX_ALLOWED_DOMAINS = 20;
 const MAX_LIST_LIMIT = 100;
@@ -56,6 +71,55 @@ const MAX_TASK_PAGES = 5_000;
 const DEFAULT_TEST_START_URL = 'https://test-job.luxray.invalid/';
 
 const SCOPE_KEYS = ['allowedDomains', 'maxDepth', 'maxPages', 'includeSubdomains'] as const;
+
+const REPORT_KEYS = [
+  'version',
+  'taskId',
+  'attempt',
+  'outcome',
+  'startUrl',
+  'startedAt',
+  'finishedAt',
+  'durationMs',
+  'truncatedByLimit',
+  'limits',
+  'totals',
+  'authentication',
+  'pageCount',
+  'pageDigest',
+  'artifactDir',
+] as const;
+
+const REPORT_LIMIT_KEYS = [
+  'maxPages',
+  'maxDepth',
+  'pageTimeoutMs',
+  'settleTimeoutMs',
+  'maxDurationMs',
+  'checkpointEveryPages',
+] as const;
+
+const REPORT_TOTAL_KEYS = [
+  'pagesVisited',
+  'pagesFailed',
+  'duplicatePages',
+  'authRequiredPages',
+  'transactionsCaptured',
+  'linksDiscovered',
+  'frontierRemaining',
+] as const;
+
+const REPORT_AUTH_KEYS = ['strategy', 'loginUrl', 'finalUrl', 'cookies', 'headers'] as const;
+
+const REPORT_AUTH_STRATEGIES = [
+  'form',
+  'manual',
+  'headers',
+  'cookies',
+  'session',
+] as const;
+
+const REPORT_DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
 
 const DOMAIN_PATTERN =
   /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -299,19 +363,32 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
+   * The structured outcome of the attempt that completed the task, or null when
+   * the task never completed (or completed without a report, as a TEST job can).
+   */
+  public async getTaskReport(
+    workspaceId: string,
+    taskId: string,
+  ): Promise<ExplorationTaskReport | null> {
+    await this.requireTask(workspaceId, taskId);
+    return this.repository.findReport(workspaceId, taskId);
+  }
+
+  /**
    * Persists pages that streamed in while the agent crawled.
    *
    * Deliberately silent in the lifecycle feed: the page results have their own
    * stream, and mirroring them again as task events would double every page in
-   * the event log. Returns the number of genuinely new rows, so a redelivery is
-   * visible as zero rather than as an error.
+   * the event log. Returns the number of rows inserted or genuinely changed, so
+   * a fenced page or an identical redelivery is visible as zero.
    */
   public async recordCrawlPages(
     workspaceId: string,
+    agentId: string,
     taskId: string,
     pages: readonly CrawlPageResult[],
   ): Promise<number> {
-    return this.repository.appendPages(workspaceId, taskId, pages);
+    return this.repository.appendPages({ workspaceId, taskId, agentId, pages });
   }
 
   /* ---------------------------------------------------------------------- */
@@ -710,6 +787,11 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
       readonly leaseId?: string | null;
       /** Execution summary the agent reported, kept in the event history. */
       readonly summary?: Record<string, unknown>;
+      /**
+       * Structured outcome of a crawl. Only an agent sends this, and only with
+       * COMPLETED; it is stored in the same transaction as the transition.
+       */
+      readonly crawlReport?: unknown;
     },
   ): Promise<ExplorationTask> {
     if (!(REPORTABLE_EXPLORATION_STATUSES as readonly string[]).includes(report.status)) {
@@ -726,7 +808,25 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
       );
     }
 
-    if (task.explorationStatus === report.status) return task.toDto();
+    const now = Date.now();
+    const storedReport =
+      report.crawlReport === undefined
+        ? undefined
+        : this.normalizeCrawlReport(report.crawlReport, task, now);
+
+    if (storedReport && report.status !== 'COMPLETED') {
+      throw new BadRequestException('A crawl report accompanies only a COMPLETED status.');
+    }
+
+    if (task.explorationStatus === report.status) {
+      // Kafka is at-least-once, so a duplicate completion must be a no-op. A
+      // second account of the same attempt that names a different page set is a
+      // contradiction, not a duplicate, and is rejected instead of overwriting.
+      if (storedReport) {
+        await this.assertStoredReportMatches(workspaceId, taskId, storedReport);
+      }
+      return task.toDto();
+    }
     this.assertTransition(task, report.status);
 
     const error = this.normalizeFailureReason(report.error);
@@ -739,37 +839,50 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
     if (error) metadata['error'] = error;
     if (summary) metadata['summary'] = summary;
 
-    const now = Date.now();
     const terminal = report.status === 'COMPLETED' || report.status === 'FAILED';
 
-    const updated = await this.repository.transition(workspaceId, taskId, {
-      from: [task.explorationStatus],
-      to: report.status,
-      at: now,
-      patch: {
-        lastError: report.status === 'FAILED' ? error : null,
-        completedAt: report.status === 'COMPLETED' ? now : null,
-        leaseId: terminal ? null : undefined,
-        leaseExpiresAt: terminal ? null : undefined,
-        acknowledgedAt: terminal ? null : undefined,
-        progress:
-          report.status === 'COMPLETED'
-            ? { percent: 100, message: 'Completed', updatedAt: now }
-            : undefined,
-      },
-      event: {
-        type: 'STATUS_CHANGED',
-        fromStatus: task.explorationStatus,
-        toStatus: report.status,
-        actorUserId: userId,
-        // Only attribute execution reports to the agent. An operator acting
-        // through HTTP is identified by their user id and must not be recorded
-        // as the agent that was assigned the task.
-        actorAgentId: userId === null ? task.assignedAgentId : null,
-        metadata: Object.keys(metadata).length > 0 ? metadata : undefined,
-        createdAt: now,
-      },
-    });
+    let updated: ExplorationTaskEntity | null;
+    try {
+      updated = await this.repository.transition(workspaceId, taskId, {
+        from: [task.explorationStatus],
+        to: report.status,
+        at: now,
+        // Fenced on the attempt the report names, so an attempt that was
+        // requeued and reassigned between the read and this write loses.
+        expectAttempt: storedReport?.attempt,
+        report: storedReport,
+        patch: {
+          lastError: report.status === 'FAILED' ? error : null,
+          completedAt: report.status === 'COMPLETED' ? now : null,
+          leaseId: terminal ? null : undefined,
+          leaseExpiresAt: terminal ? null : undefined,
+          acknowledgedAt: terminal ? null : undefined,
+          progress:
+            report.status === 'COMPLETED'
+              ? { percent: 100, message: 'Completed', updatedAt: now }
+              : undefined,
+        },
+        event: {
+          type: 'STATUS_CHANGED',
+          fromStatus: task.explorationStatus,
+          toStatus: report.status,
+          actorUserId: userId,
+          // Only attribute execution reports to the agent. An operator acting
+          // through HTTP is identified by their user id and must not be recorded
+          // as the agent that was assigned the task.
+          actorAgentId: userId === null ? task.assignedAgentId : null,
+          metadata: Object.keys(metadata).length > 0 ? metadata : undefined,
+          createdAt: now,
+        },
+      });
+    } catch (err) {
+      // The conflicting write aborted the transaction: the task is still in its
+      // previous status and holds no second report.
+      if (err instanceof TaskReportConflictError) {
+        throw new ConflictException(err.message);
+      }
+      throw err;
+    }
 
     if (updated) {
       const dto = updated.toDto();
@@ -782,7 +895,15 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
     }
 
     const current = await this.requireTask(workspaceId, taskId);
-    if (current.explorationStatus === report.status) return current.toDto();
+    if (current.explorationStatus === report.status) {
+      // The transition lost a race but reached the same status. Re-check the
+      // stored report so a contradictory payload still fails instead of being
+      // mistaken for a duplicate.
+      if (storedReport) {
+        await this.assertStoredReportMatches(workspaceId, taskId, storedReport);
+      }
+      return current.toDto();
+    }
     throw new ConflictException(
       `Task changed to ${current.explorationStatus} before the status report applied.`,
     );
@@ -1064,6 +1185,7 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
     status: ReportableExplorationTaskStatus,
     error?: string,
     summary?: Record<string, unknown>,
+    crawlReport?: unknown,
   ): Promise<ExplorationTask> {
     const task = await this.requireTask(workspaceId, taskId);
     this.assertAgentOwnership(task, agentId);
@@ -1077,6 +1199,7 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
       error,
       leaseId,
       summary,
+      crawlReport,
     });
   }
 
@@ -1307,6 +1430,313 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
       throw new BadRequestException('error must be at most 2000 characters.');
     }
     return trimmed;
+  }
+
+  /**
+   * Validates an agent's structured report and returns the transition payload.
+   *
+   * The report crosses a trust boundary (a remote agent serialized it), so it is
+   * rebuilt field by field. Unknown keys are rejected rather than copied, which
+   * keeps credential-shaped fields from ever being stored by accident.
+   */
+  private normalizeCrawlReport(
+    raw: unknown,
+    task: ExplorationTaskEntity,
+    receivedAt: number,
+  ): TransitionReportInput {
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+      throw new BadRequestException('report must be a JSON object.');
+    }
+
+    if (Buffer.byteLength(JSON.stringify(raw), 'utf8') > MAX_REPORT_BYTES) {
+      throw new BadRequestException(
+        `report must be at most ${MAX_REPORT_BYTES} bytes when serialized.`,
+      );
+    }
+
+    const value = raw as Record<string, unknown>;
+    this.assertExactKeys(value, REPORT_KEYS, 'report');
+
+    if (value.version !== 1) {
+      throw new BadRequestException('report.version must be 1.');
+    }
+    if (value.taskId !== task.id) {
+      throw new BadRequestException('report.taskId does not match the task.');
+    }
+    if (task.assignedAgentId === null) {
+      throw new BadRequestException('A report can only be supplied by the assigned agent.');
+    }
+    const attempt = this.reportInteger(value.attempt, 'report.attempt', 1, task.maxAttempts);
+    if (attempt !== task.attempts) {
+      throw new BadRequestException(
+        `report.attempt must be the current attempt (${task.attempts}).`,
+      );
+    }
+    if (value.outcome !== 'completed') {
+      throw new BadRequestException("report.outcome must be 'completed'.");
+    }
+    if (typeof value.startUrl !== 'string' || value.startUrl !== task.startUrl) {
+      throw new BadRequestException('report.startUrl does not match the task.');
+    }
+
+    const startedAt = this.reportInteger(value.startedAt, 'report.startedAt', 1);
+    const finishedAt = this.reportInteger(value.finishedAt, 'report.finishedAt', 1);
+    if (finishedAt < startedAt) {
+      throw new BadRequestException('report.finishedAt must not precede startedAt.');
+    }
+    const durationMs = this.reportInteger(value.durationMs, 'report.durationMs', 0);
+    if (typeof value.truncatedByLimit !== 'boolean') {
+      throw new BadRequestException('report.truncatedByLimit must be a boolean.');
+    }
+
+    const limits = this.normalizeReportLimits(value.limits);
+    const totals = this.normalizeReportTotals(value.totals);
+    const authentication = this.normalizeReportAuthentication(value.authentication);
+    const pageCount = this.reportInteger(
+      value.pageCount,
+      'report.pageCount',
+      0,
+      MAX_REPORT_PAGES,
+    );
+    if (typeof value.pageDigest !== 'string' || !REPORT_DIGEST_PATTERN.test(value.pageDigest)) {
+      throw new BadRequestException('report.pageDigest must be a sha256:<hex> digest.');
+    }
+    if (
+      value.artifactDir !== null &&
+      (typeof value.artifactDir !== 'string' ||
+        value.artifactDir.length === 0 ||
+        value.artifactDir.length > MAX_URL_LENGTH ||
+        /[\r\n]/.test(value.artifactDir))
+    ) {
+      throw new BadRequestException('report.artifactDir must be a path or null.');
+    }
+
+    const stored: ExplorationReport = {
+      version: 1,
+      taskId: task.id,
+      attempt,
+      outcome: 'completed',
+      startUrl: task.startUrl,
+      startedAt,
+      finishedAt,
+      durationMs,
+      truncatedByLimit: value.truncatedByLimit,
+      limits,
+      totals,
+      authentication,
+      pageCount,
+      pageDigest: value.pageDigest,
+      artifactDir: value.artifactDir,
+    };
+
+    return {
+      attempt,
+      agentId: task.assignedAgentId,
+      pageCount,
+      pageDigest: value.pageDigest,
+      report: stored,
+      receivedAt,
+    };
+  }
+
+  private normalizeReportLimits(raw: unknown): ExplorationReportLimits {
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+      throw new BadRequestException('report.limits must be a JSON object.');
+    }
+    const value = raw as Record<string, unknown>;
+    this.assertExactKeys(value, REPORT_LIMIT_KEYS, 'report.limits');
+
+    return {
+      maxPages: this.reportInteger(value.maxPages, 'report.limits.maxPages', 1, MAX_REPORT_PAGES),
+      maxDepth: this.reportInteger(value.maxDepth, 'report.limits.maxDepth', 1, 20),
+      pageTimeoutMs: this.reportInteger(
+        value.pageTimeoutMs,
+        'report.limits.pageTimeoutMs',
+        0,
+        600_000,
+      ),
+      settleTimeoutMs: this.reportInteger(
+        value.settleTimeoutMs,
+        'report.limits.settleTimeoutMs',
+        0,
+        600_000,
+      ),
+      maxDurationMs: this.reportInteger(
+        value.maxDurationMs,
+        'report.limits.maxDurationMs',
+        0,
+        86_400_000,
+      ),
+      checkpointEveryPages: this.reportInteger(
+        value.checkpointEveryPages,
+        'report.limits.checkpointEveryPages',
+        1,
+        MAX_REPORT_PAGES,
+      ),
+    };
+  }
+
+  private normalizeReportTotals(raw: unknown): ExplorationReportTotals {
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+      throw new BadRequestException('report.totals must be a JSON object.');
+    }
+    const value = raw as Record<string, unknown>;
+    this.assertExactKeys(value, REPORT_TOTAL_KEYS, 'report.totals');
+
+    const pagesVisited = this.reportInteger(
+      value.pagesVisited,
+      'report.totals.pagesVisited',
+      0,
+      MAX_REPORT_PAGES,
+    );
+
+    return {
+      pagesVisited,
+      pagesFailed: this.reportInteger(
+        value.pagesFailed,
+        'report.totals.pagesFailed',
+        0,
+        pagesVisited,
+      ),
+      duplicatePages: this.reportInteger(
+        value.duplicatePages,
+        'report.totals.duplicatePages',
+        0,
+        pagesVisited,
+      ),
+      authRequiredPages: this.reportInteger(
+        value.authRequiredPages,
+        'report.totals.authRequiredPages',
+        0,
+        pagesVisited,
+      ),
+      transactionsCaptured: this.reportInteger(
+        value.transactionsCaptured,
+        'report.totals.transactionsCaptured',
+        0,
+      ),
+      linksDiscovered: this.reportInteger(
+        value.linksDiscovered,
+        'report.totals.linksDiscovered',
+        0,
+      ),
+      frontierRemaining: this.reportInteger(
+        value.frontierRemaining,
+        'report.totals.frontierRemaining',
+        0,
+      ),
+    };
+  }
+
+  private normalizeReportAuthentication(
+    raw: unknown,
+  ): ExplorationReportAuthentication | null {
+    if (raw === null) return null;
+    if (typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new BadRequestException('report.authentication must be an object or null.');
+    }
+    const value = raw as Record<string, unknown>;
+    this.assertExactKeys(value, REPORT_AUTH_KEYS, 'report.authentication');
+
+    const strategy = value.strategy;
+    if (
+      typeof strategy !== 'string' ||
+      !(REPORT_AUTH_STRATEGIES as readonly string[]).includes(strategy)
+    ) {
+      throw new BadRequestException(
+        `report.authentication.strategy must be one of ${REPORT_AUTH_STRATEGIES.join(', ')}.`,
+      );
+    }
+
+    return {
+      strategy: strategy as ExplorationReportAuthentication['strategy'],
+      loginUrl: this.reportUrl(value.loginUrl, 'report.authentication.loginUrl'),
+      finalUrl: this.reportUrl(value.finalUrl, 'report.authentication.finalUrl'),
+      cookies:
+        value.cookies === null
+          ? null
+          : this.reportInteger(value.cookies, 'report.authentication.cookies', 0, 10_000),
+      headers: this.reportInteger(value.headers, 'report.authentication.headers', 0, 10_000),
+    };
+  }
+
+  private reportInteger(raw: unknown, field: string, min: number, max?: number): number {
+    if (typeof raw !== 'number' || !Number.isInteger(raw)) {
+      throw new BadRequestException(`${field} must be an integer.`);
+    }
+    if (raw < min || (max !== undefined && raw > max)) {
+      throw new BadRequestException(
+        max === undefined ? `${field} must be at least ${min}.` : `${field} must be between ${min} and ${max}.`,
+      );
+    }
+    return raw;
+  }
+
+  private reportUrl(raw: unknown, field: string): string | null {
+    if (raw === null) return null;
+    if (typeof raw !== 'string') {
+      throw new BadRequestException(`${field} must be a URL or null.`);
+    }
+    const trimmed = raw.trim();
+    if (trimmed.length === 0 || trimmed.length > MAX_URL_LENGTH) {
+      throw new BadRequestException(`${field} must be between 1 and ${MAX_URL_LENGTH} characters.`);
+    }
+    let url: URL;
+    try {
+      url = new URL(trimmed);
+    } catch {
+      throw new BadRequestException(`${field} must be an absolute URL.`);
+    }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      throw new BadRequestException(`${field} must use http or https.`);
+    }
+    if (url.username || url.password) {
+      throw new BadRequestException(`${field} must not embed credentials.`);
+    }
+    return trimmed;
+  }
+
+  private assertExactKeys(
+    value: Record<string, unknown>,
+    keys: readonly string[],
+    field: string,
+  ): void {
+    for (const key of Object.keys(value)) {
+      if (!keys.includes(key)) {
+        throw new BadRequestException(`${field}.${key} is not a recognized field.`);
+      }
+    }
+    for (const key of keys) {
+      if (!(key in value)) {
+        throw new BadRequestException(`${field}.${key} is required.`);
+      }
+    }
+  }
+
+  /**
+   * The completion already happened. A redelivery must carry the same page set
+   * as the stored report; anything else is a different execution claiming the
+   * same attempt.
+   */
+  private async assertStoredReportMatches(
+    workspaceId: string,
+    taskId: string,
+    incoming: TransitionReportInput,
+  ): Promise<void> {
+    const stored = await this.repository.findReport(workspaceId, taskId, incoming.attempt);
+    if (!stored) {
+      throw new ConflictException(
+        'Task is already completed without a stored report; a report cannot be attached now.',
+      );
+    }
+    if (
+      stored.pageDigest !== incoming.pageDigest ||
+      stored.pageCount !== incoming.pageCount
+    ) {
+      throw new ConflictException(
+        `A different exploration report is already stored for attempt ${incoming.attempt}.`,
+      );
+    }
   }
 
   private normalizeSummary(raw: unknown): Record<string, unknown> | null {

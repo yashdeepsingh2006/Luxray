@@ -1,4 +1,4 @@
-import type { AgentStatus } from '@luxray/shared';
+import type { AgentStatus, ExplorationReport } from '@luxray/shared';
 import type {
   MembershipRecord,
   UserRecord,
@@ -265,6 +265,37 @@ export const MIGRATIONS: readonly Migration[] = [
         ON exploration_task_pages (workspace_id, task_id, observed_at);
     `,
   },
+  {
+    id: '006_exploration_task_reports',
+    sql: `
+      -- One structured outcome per attempt, written in the same transaction as
+      -- the COMPLETED transition. The primary key is (task_id, attempt) because
+      -- every execution has its own attempt number; only one attempt can reach
+      -- COMPLETED, so the latest row is the report of record.
+      --
+      -- Pages stay in exploration_task_pages. This table carries metadata only:
+      -- a full page manifest could approach Kafka's 1 MB record limit, and the
+      -- pages already arrive as their own ordered records.
+      CREATE TABLE exploration_task_reports (
+        task_id      text    NOT NULL REFERENCES exploration_tasks(id) ON DELETE CASCADE,
+        attempt      integer NOT NULL,
+        workspace_id text    NOT NULL,
+        agent_id     text    NOT NULL,
+        report       jsonb   NOT NULL,
+        page_count   integer NOT NULL,
+        page_digest  text    NOT NULL,
+        received_at  bigint  NOT NULL,
+        PRIMARY KEY (task_id, attempt),
+        CONSTRAINT exploration_task_reports_attempt_chk CHECK (attempt >= 1),
+        CONSTRAINT exploration_task_reports_page_count_chk CHECK (page_count >= 0),
+        CONSTRAINT exploration_task_reports_digest_chk
+          CHECK (page_digest ~ '^sha256:[0-9a-f]{64}$')
+      );
+
+      CREATE INDEX exploration_task_reports_workspace_idx
+        ON exploration_task_reports (workspace_id, task_id, attempt DESC);
+    `,
+  },
 ];
 
 export interface AgentRow {
@@ -401,5 +432,16 @@ export interface ExplorationTaskPageRow {
   readonly auth_required: boolean;
   readonly error: string | null;
   readonly observed_at: string | number;
+  readonly received_at: string | number;
+}
+
+export interface ExplorationTaskReportRow {
+  readonly task_id: string;
+  readonly attempt: number;
+  readonly workspace_id: string;
+  readonly agent_id: string;
+  readonly report: ExplorationReport;
+  readonly page_count: number;
+  readonly page_digest: string;
   readonly received_at: string | number;
 }

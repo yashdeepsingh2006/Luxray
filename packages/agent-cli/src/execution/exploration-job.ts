@@ -1,8 +1,9 @@
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
-import type { CrawlPageResult, ExplorationTask } from '@luxray/shared';
+import type { CrawlPageResult, ExplorationReport, ExplorationTask } from '@luxray/shared';
 import type { ExplorationWorker, ExplorationOutcome, PageObservation } from '@luxray/exploration-worker';
 import { DEFAULT_EXPLORATION_LIMITS } from '@luxray/exploration-worker';
-import type { ExplorationJobRunner } from './task-executor.js';
+import type { ExplorationJobResult, ExplorationJobRunner } from './task-executor.js';
 
 /**
  * Operator-supplied sign-in for crawls started from this terminal.
@@ -77,7 +78,7 @@ export function createExplorationRunner(
   worker: ExplorationWorker,
   options: ExplorationRunnerOptions,
 ): ExplorationJobRunner {
-  return async (execution, task: ExplorationTask) => {
+  return async (execution, task: ExplorationTask): Promise<ExplorationJobResult> => {
     const scope = task.scope ?? {};
     const allowedDomains =
       scope.allowedDomains && scope.allowedDomains.length > 0
@@ -86,6 +87,11 @@ export function createExplorationRunner(
 
     const maySignIn = options.auth ? await (options.auth.appliesTo?.(task.id) ?? true) : false;
     const auth = maySignIn ? options.auth ?? null : null;
+
+    // The digest must describe the page set the control plane stores, which is
+    // keyed by URL. A URL re-observed later supersedes the earlier row, so the
+    // collector keeps the last observation and the report is built from that.
+    const emitted = new Map<string, CrawlPageResult>();
 
     const outcome = await worker.explore({
       startUrl: task.startUrl,
@@ -117,21 +123,73 @@ export function createExplorationRunner(
       signal: execution.signal,
       onProgress: execution.reportProgress,
       onCheckpoint: execution.checkpoint,
-      onPage: options.onPage
-        ? (observed: PageObservation, sequence: number) =>
-            options.onPage?.(toPageResult(task, observed, sequence))
-        : undefined,
+      // Always collect, even when nobody subscribed: the report's digest and
+      // page count have to describe what the run emitted, not what a caller
+      // happened to forward.
+      onPage: (observed: PageObservation, sequence: number) => {
+        const page = toPageResult(task, observed, sequence);
+        emitted.set(page.url, page);
+        options.onPage?.(page);
+      },
       logger: options.logger,
     });
 
     options.onFinished?.({ taskId: task.id, startUrl: task.startUrl, outcome });
 
-    return {
-      ...outcome.run.summary,
+    const pages = [...emitted.values()].sort((a, b) => a.sequence - b.sequence);
+    const summary = outcome.run.summary;
+
+    const report: ExplorationReport = {
+      version: 1,
+      taskId: task.id,
+      attempt: task.attempts,
+      outcome: 'completed',
+      startUrl: summary.startUrl,
+      startedAt: summary.startedAt,
+      finishedAt: summary.finishedAt,
+      durationMs: summary.durationMs,
+      truncatedByLimit: summary.truncatedByLimit,
+      limits: summary.limits,
+      totals: {
+        pagesVisited: summary.pagesVisited,
+        pagesFailed: summary.pagesFailed,
+        duplicatePages: summary.duplicatePages,
+        authRequiredPages: pages.filter((page) => page.authRequired).length,
+        transactionsCaptured: summary.transactionsCaptured,
+        linksDiscovered: summary.linksDiscovered,
+        frontierRemaining: summary.frontierRemaining,
+      },
+      authentication: summary.authentication ?? null,
+      pageCount: pages.length,
+      pageDigest: digestPages(pages),
       artifactDir: outcome.paths.dir,
-      transactionsCaptured: outcome.transactionsCaptured,
+    };
+
+    return {
+      summary: {
+        ...summary,
+        artifactDir: outcome.paths.dir,
+        transactionsCaptured: outcome.transactionsCaptured,
+      },
+      report,
     };
   };
+}
+
+/**
+ * Identity of a streamed page set: `sha256:<hex>` over `sequence:url` lines in
+ * visit order.
+ *
+ * The digest lets the control plane tell a redelivered report from a second,
+ * different execution of the same attempt without shipping the page manifest in
+ * the completion frame.
+ */
+export function digestPages(
+  pages: readonly { readonly sequence: number; readonly url: string }[],
+): string {
+  const hash = createHash('sha256');
+  for (const page of pages) hash.update(`${page.sequence}:${page.url}\n`);
+  return `sha256:${hash.digest('hex')}`;
 }
 
 /**
@@ -148,6 +206,9 @@ function toPageResult(
 ): CrawlPageResult {
   return {
     taskId: task.id,
+    // The agent's current attempt fences this observation on the server: a page
+    // from an execution that was already requeued is stored nowhere.
+    attempt: task.attempts,
     sequence,
     url: page.url,
     depth: page.depth,

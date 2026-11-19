@@ -4,9 +4,12 @@ import type {
   AgentTaskOfferMessage,
   AgentTaskServerMessage,
   CrawlPageResult,
+  ExplorationReport,
+  ExplorationTask,
   StreamEnvelope,
   TaskStreamEvent,
 } from '@luxray/shared';
+import { createHash } from 'node:crypto';
 import { AgentsService } from '../../agents/services/agents.service';
 import { AgentCryptoService } from '../../agents/services/agent-crypto.service';
 import { InMemoryAgentRepository } from '../../agents/storage/in-memory-agent.repository';
@@ -35,6 +38,7 @@ class FakeTransport implements StreamTransport {
     message: AgentTaskServerMessage;
   }> = [];
   public readonly events: TaskStreamEvent[] = [];
+  public readonly results: StreamEnvelope<CrawlPageResult>[] = [];
 
   public async start(handlers: StreamHandlers): Promise<void> {
     if (this.handlers) throw new Error('Already started.');
@@ -47,6 +51,10 @@ class FakeTransport implements StreamTransport {
     message: AgentTaskServerMessage,
   ): Promise<void> {
     this.commands.push({ agentId, workspaceId, message });
+  }
+
+  public async publishResult(envelope: StreamEnvelope<CrawlPageResult>): Promise<void> {
+    this.results.push(envelope);
   }
 
   public async publishEvent(event: TaskStreamEvent): Promise<void> {
@@ -149,9 +157,10 @@ describe('AgentTaskDispatcher over the stream transport', () => {
     return tasks.assignTask(WS, USER, task.id, agentId);
   }
 
-  function page(taskId: string, sequence: number): CrawlPageResult {
+  function page(taskId: string, sequence: number, attempt = 1): CrawlPageResult {
     return {
       taskId,
+      attempt,
       sequence,
       url: `https://example.test/${sequence}`,
       depth: 0,
@@ -162,9 +171,56 @@ describe('AgentTaskDispatcher over the stream transport', () => {
       linksFound: 2,
       transactions: 0,
       durationMs: 12,
-      observedAt: Date.now(),
+      observedAt: 1_700_000_000_000 + sequence,
       error: null,
       authRequired: false,
+    };
+  }
+
+  function digestOf(pages: readonly CrawlPageResult[]): string {
+    const hash = createHash('sha256');
+    for (const entry of pages) hash.update(`${entry.sequence}:${entry.url}\n`);
+    return `sha256:${hash.digest('hex')}`;
+  }
+
+  function reportFor(
+    task: ExplorationTask,
+    pages: readonly CrawlPageResult[],
+    overrides: Partial<ExplorationReport> = {},
+  ): ExplorationReport {
+    const startedAt = 1_700_000_000_000;
+    return {
+      version: 1,
+      taskId: task.id,
+      attempt: task.attempts,
+      outcome: 'completed',
+      startUrl: task.startUrl,
+      startedAt,
+      finishedAt: startedAt + 1_000,
+      durationMs: 1_000,
+      truncatedByLimit: false,
+      limits: {
+        maxPages: 25,
+        maxDepth: 2,
+        pageTimeoutMs: 20_000,
+        settleTimeoutMs: 3_000,
+        maxDurationMs: 480_000,
+        checkpointEveryPages: 5,
+      },
+      totals: {
+        pagesVisited: pages.length,
+        pagesFailed: 0,
+        duplicatePages: 0,
+        authRequiredPages: 0,
+        transactionsCaptured: 0,
+        linksDiscovered: 0,
+        frontierRemaining: 0,
+      },
+      authentication: null,
+      pageCount: pages.length,
+      pageDigest: digestOf(pages),
+      artifactDir: '/var/lib/luxray/artifacts',
+      ...overrides,
     };
   }
 
@@ -306,17 +362,206 @@ describe('AgentTaskDispatcher over the stream transport', () => {
     expect(detail.task.explorationStatus).toBe('INITIALIZING');
   });
 
-  it('stores streamed pages idempotently, as Kafka redelivery demands', async () => {
+  it('stores streamed pages idempotently and mirrors only durable observations', async () => {
     const registration = await register('Streaming Agent');
     const assigned = await createAssigned(registration.agent.id);
+    const agentId = registration.agent.id;
 
-    await transport.result(registration.agent.id, WS, page(assigned.id, 1));
-    await transport.result(registration.agent.id, WS, page(assigned.id, 1));
-    await transport.result(registration.agent.id, WS, page(assigned.id, 2));
+    await transport.result(agentId, WS, page(assigned.id, 1));
+    await transport.result(agentId, WS, page(assigned.id, 1));
+    await transport.result(agentId, WS, page(assigned.id, 2));
 
     const pages = await tasks.listTaskPages(WS, assigned.id);
     expect(pages.map((entry) => entry.sequence)).toEqual([1, 2]);
     expect(pages[0]?.url).toBe('https://example.test/1');
+
+    const mirrored = transport.results.filter((entry) => entry.payload.taskId === assigned.id);
+    expect(mirrored.map((entry) => entry.payload.sequence)).toEqual([1, 2]);
+    expect(mirrored[0]?.kind).toBe('result');
+  });
+
+  it('ignores a page from an attempt that is no longer current', async () => {
+    const registration = await register('Stale Attempt Agent');
+    const assigned = await createAssigned(registration.agent.id);
+
+    await transport.result(registration.agent.id, WS, page(assigned.id, 1, 2));
+
+    expect(await tasks.listTaskPages(WS, assigned.id)).toHaveLength(0);
+    expect(transport.results.filter((entry) => entry.payload.taskId === assigned.id)).toHaveLength(0);
+    const detail = await tasks.getTaskDetail(WS, assigned.id);
+    expect(detail.task.explorationStatus).toBe('INITIALIZING');
+  });
+
+  it('ignores a page that arrives after the task completed', async () => {
+    const registration = await register('Late Page Agent');
+    const assigned = await createAssigned(registration.agent.id);
+    const agentId = registration.agent.id;
+    const leaseId = assigned.leaseId ?? '';
+    await tasks.acknowledgeTask(WS, agentId, assigned.id, leaseId);
+
+    await transport.report(agentId, WS, {
+      type: 'task.complete',
+      version: '1.0',
+      agentId,
+      taskId: assigned.id,
+      leaseId,
+      timestamp: Date.now(),
+    });
+
+    await transport.result(agentId, WS, page(assigned.id, 1));
+
+    expect(await tasks.listTaskPages(WS, assigned.id)).toHaveLength(0);
+    expect(transport.results.filter((entry) => entry.payload.taskId === assigned.id)).toHaveLength(0);
+  });
+
+  it('stores the structured report in the same transition as the completion', async () => {
+    const registration = await register('Report Agent');
+    const assigned = await createAssigned(registration.agent.id);
+    const agentId = registration.agent.id;
+    const leaseId = assigned.leaseId ?? '';
+    // What the server knows about the assignment at dispatch time.
+    const dispatched = await tasks.getTaskDetail(WS, assigned.id);
+    await tasks.acknowledgeTask(WS, agentId, assigned.id, leaseId);
+    const pages = [page(assigned.id, 1), page(assigned.id, 2)];
+    for (const entry of pages) await transport.result(agentId, WS, entry);
+
+    const report = reportFor(dispatched.task, pages);
+    await transport.report(agentId, WS, {
+      type: 'task.complete',
+      version: '1.0',
+      agentId,
+      taskId: assigned.id,
+      leaseId,
+      summary: { pagesVisited: 2 },
+      report,
+      timestamp: Date.now(),
+    });
+
+    const detail = await tasks.getTaskDetail(WS, assigned.id);
+    expect(detail.task.explorationStatus).toBe('COMPLETED');
+
+    const stored = await tasks.getTaskReport(WS, assigned.id);
+    expect(stored).not.toBeNull();
+    expect(stored?.attempt).toBe(dispatched.task.attempts);
+    expect(stored?.pageCount).toBe(2);
+    expect(stored?.pageDigest).toBe(report.pageDigest);
+    expect(stored?.report.totals.pagesVisited).toBe(2);
+    expect(transport.nacks(assigned.id)).toHaveLength(0);
+  });
+
+  it('treats a redelivered completion as a no-op when the report matches', async () => {
+    const registration = await register('Replay Report Agent');
+    const assigned = await createAssigned(registration.agent.id);
+    const agentId = registration.agent.id;
+    const leaseId = assigned.leaseId ?? '';
+    const dispatched = await tasks.getTaskDetail(WS, assigned.id);
+    const report = reportFor(dispatched.task, []);
+    await tasks.acknowledgeTask(WS, agentId, assigned.id, leaseId);
+
+    const message: AgentTaskClientMessage = {
+      type: 'task.complete',
+      version: '1.0',
+      agentId,
+      taskId: assigned.id,
+      leaseId,
+      report,
+      timestamp: Date.now(),
+    };
+
+    await transport.report(agentId, WS, message);
+    const first = await tasks.getTaskReport(WS, assigned.id);
+    // Another delivery of the same record must not rewrite the stored row.
+    await transport.report(agentId, WS, message);
+    const second = await tasks.getTaskReport(WS, assigned.id);
+
+    expect(first?.receivedAt).toBe(second?.receivedAt);
+    expect(transport.nacks(assigned.id)).toHaveLength(0);
+  });
+
+  it('rejects a second, different report for an already completed attempt', async () => {
+    const registration = await register('Conflicting Report Agent');
+    const assigned = await createAssigned(registration.agent.id);
+    const agentId = registration.agent.id;
+    const leaseId = assigned.leaseId ?? '';
+    const dispatched = await tasks.getTaskDetail(WS, assigned.id);
+    await tasks.acknowledgeTask(WS, agentId, assigned.id, leaseId);
+    const pages = [page(assigned.id, 1)];
+    const first = reportFor(dispatched.task, pages);
+
+    await transport.report(agentId, WS, {
+      type: 'task.complete',
+      version: '1.0',
+      agentId,
+      taskId: assigned.id,
+      leaseId,
+      report: first,
+      timestamp: Date.now(),
+    });
+
+    // Same attempt, different page set: a different execution claiming the same
+    // attempt, not a redelivery.
+    const conflicting = reportFor(dispatched.task, []);
+    await transport.report(agentId, WS, {
+      type: 'task.complete',
+      version: '1.0',
+      agentId,
+      taskId: assigned.id,
+      leaseId,
+      report: conflicting,
+      timestamp: Date.now(),
+    });
+
+    const stored = await tasks.getTaskReport(WS, assigned.id);
+    expect(stored?.pageDigest).toBe(first.pageDigest);
+    expect(transport.nacks(assigned.id)).toHaveLength(1);
+    expect(transport.nacks(assigned.id)[0]?.code).toBe('LEASE_CONFLICT');
+  });
+
+  it('rejects a report naming an attempt that is not current', async () => {
+    const registration = await register('Stale Report Agent');
+    const assigned = await createAssigned(registration.agent.id);
+    const agentId = registration.agent.id;
+    const dispatched = await tasks.getTaskDetail(WS, assigned.id);
+
+    const stale = reportFor(dispatched.task, [], {
+      attempt: dispatched.task.attempts + 1,
+    });
+    await transport.report(agentId, WS, {
+      type: 'task.complete',
+      version: '1.0',
+      agentId,
+      taskId: assigned.id,
+      leaseId: assigned.leaseId ?? '',
+      report: stale,
+      timestamp: Date.now(),
+    });
+
+    const detail = await tasks.getTaskDetail(WS, assigned.id);
+    expect(detail.task.explorationStatus).toBe('INITIALIZING');
+    expect(await tasks.getTaskReport(WS, assigned.id)).toBeNull();
+    expect(transport.nacks(assigned.id)[0]?.code).toBe('INVALID_TASK_MESSAGE');
+  });
+
+  it('does not store a report for a task that never completed', async () => {
+    const registration = await register('Failed Report Agent');
+    const assigned = await createAssigned(registration.agent.id);
+    const agentId = registration.agent.id;
+    const dispatched = await tasks.getTaskDetail(WS, assigned.id);
+
+    await transport.report(agentId, WS, {
+      type: 'task.fail',
+      version: '1.0',
+      agentId,
+      taskId: assigned.id,
+      leaseId: assigned.leaseId ?? '',
+      error: 'browser crashed',
+      // A failure never carries a report; the field is not even part of it.
+      timestamp: Date.now(),
+    });
+
+    expect(await tasks.getTaskReport(WS, assigned.id)).toBeNull();
+    const detail = await tasks.getTaskDetail(WS, assigned.id);
+    expect(detail.task.explorationStatus).toBe('FAILED');
   });
 
   it('ignores a page record whose workspace does not own the task', async () => {

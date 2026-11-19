@@ -1,4 +1,5 @@
 import * as crypto from 'node:crypto';
+import type { ExplorationReport } from '@luxray/shared';
 import { DatabaseService } from '../database.service';
 import { PostgresIdentityRepository } from '../../modules/identity/postgres-identity.repository';
 import { EmailAlreadyRegisteredError } from '../../modules/identity/domain';
@@ -444,6 +445,123 @@ describeWithDatabase('PostgreSQL adapters (integration)', () => {
 
       const events = await tasks.listEvents('ws_1', first.task.id, 10);
       expect(events.filter((entry) => entry.type === 'CREATED')).toHaveLength(1);
+    });
+
+    it('writes a report with the completion and fences pages by agent and attempt', async () => {
+      const agent = makeAgent();
+      await agents.create(agent);
+      const { task } = await createTask();
+      const now = Date.now();
+
+      const assigned = await tasks.transition('ws_1', task.id, {
+        from: ['QUEUED'],
+        to: 'INITIALIZING',
+        at: now,
+        patch: {
+          assignedAgentId: agent.id,
+          leaseId: 'lease_1',
+          leaseExpiresAt: now + 60_000,
+          incrementAttempts: true,
+        },
+        event: event('ASSIGNED', 'QUEUED', 'INITIALIZING', now),
+      });
+      expect(assigned?.attempts).toBe(1);
+
+      const page = {
+        taskId: task.id,
+        attempt: 1,
+        sequence: 1,
+        url: 'https://example.com/a',
+        depth: 0,
+        httpStatus: 200,
+        title: 'A',
+        fingerprint: 'sha256:a',
+        duplicateOf: null,
+        linksFound: 0,
+        transactions: 0,
+        durationMs: 10,
+        observedAt: now,
+        error: null,
+        authRequired: false,
+      };
+
+      const input = { workspaceId: 'ws_1', taskId: task.id, agentId: agent.id };
+      expect(await tasks.appendPages({ ...input, pages: [page] })).toBe(1);
+      // Identical Kafka redelivery writes nothing.
+      expect(await tasks.appendPages({ ...input, pages: [page] })).toBe(0);
+      // Another agent and another attempt are both fenced out.
+      expect(
+        await tasks.appendPages({ ...input, agentId: 'agent_intruder', pages: [page] }),
+      ).toBe(0);
+      expect(
+        await tasks.appendPages({ ...input, pages: [{ ...page, attempt: 2 }] }),
+      ).toBe(0);
+
+      const digest = `sha256:${crypto.createHash('sha256').update('1:https://example.com/a\n').digest('hex')}`;
+      const report: ExplorationReport = {
+        version: 1,
+        taskId: task.id,
+        attempt: 1,
+        outcome: 'completed',
+        startUrl: task.startUrl,
+        startedAt: now,
+        finishedAt: now + 10,
+        durationMs: 10,
+        truncatedByLimit: false,
+        limits: {
+          maxPages: 25,
+          maxDepth: 2,
+          pageTimeoutMs: 20_000,
+          settleTimeoutMs: 3_000,
+          maxDurationMs: 480_000,
+          checkpointEveryPages: 5,
+        },
+        totals: {
+          pagesVisited: 1,
+          pagesFailed: 0,
+          duplicatePages: 0,
+          authRequiredPages: 0,
+          transactionsCaptured: 0,
+          linksDiscovered: 0,
+          frontierRemaining: 0,
+        },
+        authentication: null,
+        pageCount: 1,
+        pageDigest: digest,
+        artifactDir: null,
+      };
+
+      const completed = await tasks.transition('ws_1', task.id, {
+        from: ['INITIALIZING'],
+        to: 'COMPLETED',
+        at: now + 20,
+        expectAttempt: 1,
+        patch: { completedAt: now + 20, leaseId: null, leaseExpiresAt: null },
+        report: {
+          attempt: 1,
+          agentId: agent.id,
+          pageCount: 1,
+          pageDigest: digest,
+          report,
+          receivedAt: now + 20,
+        },
+        event: event('STATUS_CHANGED', 'INITIALIZING', 'COMPLETED', now + 20),
+      });
+
+      expect(completed?.explorationStatus).toBe('COMPLETED');
+      const stored = await tasks.findReport('ws_1', task.id);
+      expect(stored?.pageDigest).toBe(digest);
+      expect(stored?.report.totals.pagesVisited).toBe(1);
+
+      // A page that arrives after the completion cannot mutate the finished run.
+      expect(
+        await tasks.appendPages({
+          ...input,
+          pages: [{ ...page, sequence: 2, url: 'https://example.com/b' }],
+        }),
+      ).toBe(0);
+      const pages = await tasks.listPages('ws_1', task.id, 10);
+      expect(pages.map((entry) => entry.url)).toEqual(['https://example.com/a']);
     });
 
     it('scopes an idempotency key to its workspace', async () => {

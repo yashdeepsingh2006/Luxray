@@ -762,6 +762,16 @@ export interface AgentTaskCompleteMessage extends BaseAgentMessage {
   readonly leaseId: string;
   /** Execution summary recorded in the task history. */
   readonly summary?: Record<string, unknown>;
+  /**
+   * Structured outcome of an exploration run.
+   *
+   * It travels inside the completion frame on purpose: both are applied in one
+   * database transaction, so a task can never be COMPLETED without its report
+   * and a report can never be stored for a task that did not complete. Page
+   * observations precede this frame on the same task-keyed stream, so the
+   * report also cannot be applied before the pages it describes.
+   */
+  readonly report?: ExplorationReport;
 }
 
 export interface AgentTaskFailMessage extends BaseAgentMessage {
@@ -1141,6 +1151,8 @@ export interface StreamEnvelope<T> {
  */
 export interface CrawlPageResult {
   readonly taskId: string;
+  /** One-based dispatch attempt that observed the page. Fences stale runs. */
+  readonly attempt: number;
   /** One-based visit order within the run. */
   readonly sequence: number;
   readonly url: string;
@@ -1157,6 +1169,92 @@ export interface CrawlPageResult {
   readonly error: string | null;
   /** True when the page showed a sign-in wall instead of its content. */
   readonly authRequired: boolean;
+}
+
+/** How an exploration attempt ended. Only a completed run emits a report. */
+export type ExplorationReportOutcome = 'completed';
+
+/** Limits the run actually executed under, after local clamping. */
+export interface ExplorationReportLimits {
+  readonly maxPages: number;
+  readonly maxDepth: number;
+  readonly pageTimeoutMs: number;
+  readonly settleTimeoutMs: number;
+  readonly maxDurationMs: number;
+  readonly checkpointEveryPages: number;
+}
+
+/** What the crawl counted. All values are observed facts, never projections. */
+export interface ExplorationReportTotals {
+  readonly pagesVisited: number;
+  readonly pagesFailed: number;
+  readonly duplicatePages: number;
+  /** Pages skipped because they were a sign-in wall on an anonymous crawl. */
+  readonly authRequiredPages: number;
+  readonly transactionsCaptured: number;
+  readonly linksDiscovered: number;
+  readonly frontierRemaining: number;
+}
+
+/**
+ * What the run may say about authentication. Counts and URLs only: credential
+ * values never leave the agent process.
+ */
+export interface ExplorationReportAuthentication {
+  readonly strategy: 'form' | 'manual' | 'headers' | 'cookies' | 'session';
+  readonly loginUrl: string | null;
+  readonly finalUrl: string | null;
+  readonly cookies: number | null;
+  readonly headers: number;
+}
+
+/**
+ * Structured outcome of one exploration attempt.
+ *
+ * Metadata only: pages have their own records on the same ordered stream, and a
+ * thousand-URL manifest could approach Kafka's 1 MB record limit. The digest is
+ * computed over the streamed `(sequence, url)` pairs, so a replay can be told
+ * apart from a second, different execution of the same attempt.
+ */
+export interface ExplorationReport {
+  /** Contract version; bump when a consumer could misread an older shape. */
+  readonly version: 1;
+  readonly taskId: string;
+  /** Dispatch attempt this report belongs to. */
+  readonly attempt: number;
+  readonly outcome: ExplorationReportOutcome;
+  readonly startUrl: string;
+  readonly startedAt: number;
+  readonly finishedAt: number;
+  readonly durationMs: number;
+  /** True when a page/depth/time limit stopped the crawl, not an empty frontier. */
+  readonly truncatedByLimit: boolean;
+  readonly limits: ExplorationReportLimits;
+  readonly totals: ExplorationReportTotals;
+  readonly authentication: ExplorationReportAuthentication | null;
+  /** Pages the agent streamed for this attempt, deduplicated by URL. */
+  readonly pageCount: number;
+  /** `sha256:<hex>` over `sequence:url` in visit order. */
+  readonly pageDigest: string;
+  /** Agent-local artifact directory; never contains credential values. */
+  readonly artifactDir: string | null;
+}
+
+/**
+ * A report as stored by the control plane.
+ *
+ * The original payload is kept verbatim, plus the identity and receive time the
+ * server observed. `pageCount`/`pageDigest` are also columns so idempotency is
+ * checked without parsing JSON.
+ */
+export interface ExplorationTaskReport {
+  readonly taskId: string;
+  readonly attempt: number;
+  readonly agentId: string;
+  readonly receivedAt: number;
+  readonly pageCount: number;
+  readonly pageDigest: string;
+  readonly report: ExplorationReport;
 }
 
 /**

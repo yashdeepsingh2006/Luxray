@@ -105,6 +105,20 @@ describe('ExplorationTasksController', () => {
     expect(detail.events.map((event) => event.type)).toContain('CREATED');
   });
 
+  it('returns null for a task that completed without a report', async () => {
+    const { controller } = build();
+    const created = await controller.create(
+      WORKSPACE,
+      { startUrl: 'https://example.com/' },
+      principal('member'),
+      undefined,
+    );
+
+    await expect(controller.report(WORKSPACE, created.task.id)).resolves.toEqual({
+      report: null,
+    });
+  });
+
   it('assigns, reports progress, and cancels through the controller', async () => {
     const { controller, agents } = build();
     const agent = new AgentEntity({

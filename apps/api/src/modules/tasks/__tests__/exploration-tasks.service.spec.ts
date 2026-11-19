@@ -3,6 +3,7 @@ import {
   ConflictException,
   NotFoundException,
 } from '@nestjs/common';
+import type { CrawlPageResult, ExplorationReport } from '@luxray/shared';
 import { AgentEntity } from '../../agents/domain/agent.entity';
 import { InMemoryAgentRepository } from '../../agents/storage/in-memory-agent.repository';
 import { testConfig } from '../../../test-support/test-config';
@@ -1010,6 +1011,313 @@ describe('ExplorationTasksService agent execution channel', () => {
     expect(task.task.progress).toBeNull();
     expect(task.task.assignedAgentId).toBeNull();
     expect(task.task.leaseId).toBeNull();
+  });
+
+  /* -------------------------------------------------------------------- */
+  /* Structured reports and page fencing                                   */
+  /* -------------------------------------------------------------------- */
+
+  describe('structured crawl reports', () => {
+    function crawlReport(
+      task: { id: string; startUrl: string; attempts: number },
+      overrides: Partial<ExplorationReport> = {},
+    ): ExplorationReport {
+      return {
+        version: 1,
+        taskId: task.id,
+        attempt: task.attempts,
+        outcome: 'completed',
+        startUrl: task.startUrl,
+        startedAt: 1_000,
+        finishedAt: 2_000,
+        durationMs: 1_000,
+        truncatedByLimit: false,
+        limits: {
+          maxPages: 25,
+          maxDepth: 2,
+          pageTimeoutMs: 20_000,
+          settleTimeoutMs: 3_000,
+          maxDurationMs: 480_000,
+          checkpointEveryPages: 5,
+        },
+        totals: {
+          pagesVisited: 3,
+          pagesFailed: 0,
+          duplicatePages: 0,
+          authRequiredPages: 0,
+          transactionsCaptured: 4,
+          linksDiscovered: 6,
+          frontierRemaining: 0,
+        },
+        authentication: null,
+        pageCount: 3,
+        pageDigest: `sha256:${'a'.repeat(64)}`,
+        artifactDir: '/var/lib/luxray/artifacts/task',
+        ...overrides,
+      };
+    }
+
+    function page(
+      taskId: string,
+      sequence: number,
+      attempt: number,
+      overrides: Partial<CrawlPageResult> = {},
+    ): CrawlPageResult {
+      return {
+        taskId,
+        attempt,
+        sequence,
+        url: `https://example.com/page-${sequence}`,
+        depth: 1,
+        httpStatus: 200,
+        title: `Page ${sequence}`,
+        fingerprint: `fp_${sequence}`,
+        duplicateOf: null,
+        linksFound: 2,
+        transactions: 0,
+        durationMs: 20,
+        observedAt: 1_700_000_000_000 + sequence,
+        error: null,
+        authRequired: false,
+        ...overrides,
+      };
+    }
+
+    it('stores the report in the same transition that completes the task', async () => {
+      const { service, agents } = build();
+      const { agent, assigned } = await assignFresh(service, agents);
+      await service.acknowledgeTask(WS, agent.id, assigned.id, assigned.leaseId!);
+      const report = crawlReport(assigned);
+
+      const completed = await service.reportAgentStatus(
+        WS,
+        agent.id,
+        assigned.id,
+        assigned.leaseId!,
+        'COMPLETED',
+        undefined,
+        { pagesVisited: 3 },
+        report,
+      );
+
+      expect(completed.explorationStatus).toBe('COMPLETED');
+      const stored = await service.getTaskReport(WS, assigned.id);
+      expect(stored).toMatchObject({
+        taskId: assigned.id,
+        attempt: 1,
+        agentId: agent.id,
+        pageCount: 3,
+        pageDigest: report.pageDigest,
+      });
+      expect(stored?.report).toEqual(report);
+    });
+
+    it('rejects a report whose attempt is not the current one', async () => {
+      const { service, agents } = build();
+      const { agent, assigned } = await assignFresh(service, agents);
+
+      await expect(
+        service.reportAgentStatus(
+          WS,
+          agent.id,
+          assigned.id,
+          assigned.leaseId!,
+          'COMPLETED',
+          undefined,
+          undefined,
+          crawlReport(assigned, { attempt: 2 }),
+        ),
+      ).rejects.toBeInstanceOf(BadRequestException);
+
+      expect((await service.getTaskDetail(WS, assigned.id)).task.explorationStatus).toBe(
+        'INITIALIZING',
+      );
+      expect(await service.getTaskReport(WS, assigned.id)).toBeNull();
+    });
+
+    it('rejects a report on a non-completed status', async () => {
+      const { service, agents } = build();
+      const { agent, assigned } = await assignFresh(service, agents);
+
+      await expect(
+        service.reportAgentStatus(
+          WS,
+          agent.id,
+          assigned.id,
+          assigned.leaseId!,
+          'FAILED',
+          'crashed',
+          undefined,
+          crawlReport(assigned),
+        ),
+      ).rejects.toBeInstanceOf(BadRequestException);
+
+      expect(await service.getTaskReport(WS, assigned.id)).toBeNull();
+    });
+
+    it('is idempotent for a redelivered report and refuses a different one', async () => {
+      const { service, agents } = build();
+      const { agent, assigned } = await assignFresh(service, agents);
+      await service.acknowledgeTask(WS, agent.id, assigned.id, assigned.leaseId!);
+      const report = crawlReport(assigned);
+
+      const complete = (value: ExplorationReport) =>
+        service.reportAgentStatus(
+          WS,
+          agent.id,
+          assigned.id,
+          assigned.leaseId!,
+          'COMPLETED',
+          undefined,
+          undefined,
+          value,
+        );
+
+      await complete(report);
+      const first = await service.getTaskReport(WS, assigned.id);
+      await complete(report);
+      const replayed = await service.getTaskReport(WS, assigned.id);
+      expect(replayed?.receivedAt).toBe(first?.receivedAt);
+
+      await expect(
+        complete(crawlReport(assigned, { pageDigest: `sha256:${'b'.repeat(64)}` })),
+      ).rejects.toBeInstanceOf(ConflictException);
+
+      const stored = await service.getTaskReport(WS, assigned.id);
+      expect(stored?.pageDigest).toBe(report.pageDigest);
+    });
+
+    it('refuses credential-shaped fields and URLs that embed credentials', async () => {
+      const { service, agents } = build();
+      const first = await assignFresh(service, agents);
+      await service.acknowledgeTask(WS, first.agent.id, first.assigned.id, first.assigned.leaseId!);
+
+      await expect(
+        service.reportAgentStatus(
+          WS,
+          first.agent.id,
+          first.assigned.id,
+          first.assigned.leaseId!,
+          'COMPLETED',
+          undefined,
+          undefined,
+          { ...crawlReport(first.assigned), password: 'hunter2' },
+        ),
+      ).rejects.toBeInstanceOf(BadRequestException);
+
+      const second = await assignFresh(service, agents);
+      await service.acknowledgeTask(WS, second.agent.id, second.assigned.id, second.assigned.leaseId!);
+
+      const leaky = crawlReport(second.assigned, {
+        authentication: {
+          strategy: 'form',
+          loginUrl: 'https://ada:hunter2@example.com/login',
+          finalUrl: 'https://example.com/',
+          cookies: 3,
+          headers: 0,
+        },
+      });
+      await expect(
+        service.reportAgentStatus(
+          WS,
+          second.agent.id,
+          second.assigned.id,
+          second.assigned.leaseId!,
+          'COMPLETED',
+          undefined,
+          undefined,
+          leaky,
+        ),
+      ).rejects.toBeInstanceOf(BadRequestException);
+    });
+
+    it('accepts an authentication summary with counts only', async () => {
+      const { service, agents } = build();
+      const { agent, assigned } = await assignFresh(service, agents);
+      await service.acknowledgeTask(WS, agent.id, assigned.id, assigned.leaseId!);
+      const report = crawlReport(assigned, {
+        totals: {
+          pagesVisited: 3,
+          pagesFailed: 0,
+          duplicatePages: 1,
+          authRequiredPages: 1,
+          transactionsCaptured: 4,
+          linksDiscovered: 6,
+          frontierRemaining: 0,
+        },
+        authentication: {
+          strategy: 'headers',
+          loginUrl: null,
+          finalUrl: null,
+          cookies: null,
+          headers: 1,
+        },
+      });
+
+      await service.reportAgentStatus(
+        WS,
+        agent.id,
+        assigned.id,
+        assigned.leaseId!,
+        'COMPLETED',
+        undefined,
+        undefined,
+        report,
+      );
+
+      expect((await service.getTaskReport(WS, assigned.id))?.report.authentication).toEqual({
+        strategy: 'headers',
+        loginUrl: null,
+        finalUrl: null,
+        cookies: null,
+        headers: 1,
+      });
+    });
+
+    it('fences pages by agent, attempt and active status and upserts re-observations', async () => {
+      const { service, agents } = build();
+      const { agent, assigned } = await assignFresh(service, agents);
+      await service.acknowledgeTask(WS, agent.id, assigned.id, assigned.leaseId!);
+
+      expect(
+        await service.recordCrawlPages(WS, agent.id, assigned.id, [page(assigned.id, 1, 1)]),
+      ).toBe(1);
+      // Identical redelivery writes nothing.
+      expect(
+        await service.recordCrawlPages(WS, agent.id, assigned.id, [page(assigned.id, 1, 1)]),
+      ).toBe(0);
+      // A later observation of the same URL supersedes the earlier row.
+      expect(
+        await service.recordCrawlPages(WS, agent.id, assigned.id, [
+          page(assigned.id, 1, 1, { title: 'Renamed' }),
+        ]),
+      ).toBe(1);
+      // Another agent cannot write to this task.
+      expect(
+        await service.recordCrawlPages(WS, 'agent_intruder', assigned.id, [page(assigned.id, 2, 1)]),
+      ).toBe(0);
+      // A superseded attempt cannot write either.
+      expect(
+        await service.recordCrawlPages(WS, agent.id, assigned.id, [page(assigned.id, 2, 2)]),
+      ).toBe(0);
+
+      const pages = await service.listTaskPages(WS, assigned.id);
+      expect(pages).toHaveLength(1);
+      expect(pages[0]?.title).toBe('Renamed');
+
+      await service.reportAgentStatus(
+        WS,
+        agent.id,
+        assigned.id,
+        assigned.leaseId!,
+        'COMPLETED',
+      );
+      // A page that arrives after completion must not mutate a finished run.
+      expect(
+        await service.recordCrawlPages(WS, agent.id, assigned.id, [page(assigned.id, 3, 1)]),
+      ).toBe(0);
+      expect(await service.listTaskPages(WS, assigned.id)).toHaveLength(1);
+    });
   });
 
   /* -------------------------------------------------------------------- */

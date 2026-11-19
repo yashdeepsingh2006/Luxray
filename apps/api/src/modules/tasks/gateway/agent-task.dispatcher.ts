@@ -187,6 +187,7 @@ export class AgentTaskDispatcher implements AgentLifecycleHandler, OnModuleInit,
           'COMPLETED',
           undefined,
           message.summary,
+          message.report,
         );
         this.logger.log(`Task ${task.id} completed by agent ${agent.id}.`);
         return;
@@ -319,17 +320,36 @@ export class AgentTaskDispatcher implements AgentLifecycleHandler, OnModuleInit,
   /* ---------------------------------------------------------------------- */
 
   /**
-   * Persists one streamed page.
+   * Persists one streamed page, then mirrors it.
    *
-   * Kafka redelivers on a crash between handling and commit, so the write is
-   * idempotent on `(taskId, sequence)`; a duplicate is counted as zero and
-   * acknowledged. A genuine database failure throws and the record is retried.
+   * The page is matched against the task's current agent and attempt, so a page
+   * from a fenced execution is stored nowhere. Only a page the control plane
+   * actually wrote is mirrored to the results topic, which keeps that topic a
+   * statement of fact rather than of intent.
    */
   private async handleResult(envelope: StreamEnvelope<CrawlPageResult>): Promise<void> {
     const page = envelope.payload;
-    const inserted = await this.tasks.recordCrawlPages(envelope.workspaceId, page.taskId, [page]);
-    if (inserted === 0) {
-      this.logger.debug(`Page ${page.sequence} of task ${page.taskId} was already stored.`);
+    const written = await this.tasks.recordCrawlPages(
+      envelope.workspaceId,
+      envelope.agentId,
+      page.taskId,
+      [page],
+    );
+    if (written === 0) {
+      this.logger.debug(
+        `Page ${page.sequence} of task ${page.taskId} was fenced or already stored.`,
+      );
+      return;
+    }
+
+    try {
+      await this.bridge.publishResult(envelope);
+    } catch (error) {
+      // The row is durable; a failed mirror is a lost notification, not a lost
+      // observation. Retrying the record would rewrite nothing, so log instead.
+      this.logger.warn(
+        `Could not mirror page ${page.sequence} of task ${page.taskId}: ${(error as Error).message}`,
+      );
     }
   }
 

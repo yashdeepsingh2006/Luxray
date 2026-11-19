@@ -16,6 +16,7 @@ import type {
   ExplorationTaskCheckpoint,
   ExplorationTaskEvent,
   ExplorationTaskPage,
+  ExplorationTaskReport,
   ListExplorationTasksResponse,
 } from '@luxray/shared';
 import { CurrentPrincipal } from '../../identity/current-principal.decorator';
@@ -112,6 +113,19 @@ export class ExplorationTasksController {
     @Param('taskId') taskId: string,
   ): Promise<{ pages: readonly ExplorationTaskPage[] }> {
     return { pages: await this.tasks.listTaskPages(workspaceId, taskId) };
+  }
+
+  /**
+   * The structured outcome stored with the completion, or null when the task
+   * never completed. The report is metadata; the pages it counts are read from
+   * the pages endpoint above.
+   */
+  @Get(':taskId/report')
+  public async report(
+    @Param('workspaceId') workspaceId: string,
+    @Param('taskId') taskId: string,
+  ): Promise<{ report: ExplorationTaskReport | null }> {
+    return { report: await this.tasks.getTaskReport(workspaceId, taskId) };
   }
 
   @Post(':taskId/cancel')

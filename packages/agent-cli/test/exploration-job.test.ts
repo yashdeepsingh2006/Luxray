@@ -7,7 +7,7 @@ import type {
   ExplorationWorker,
   PageObservation,
 } from '@luxray/exploration-worker';
-import { createExplorationRunner } from '../dist/execution/exploration-job.js';
+import { createExplorationRunner, digestPages } from '../dist/execution/exploration-job.js';
 
 /**
  * The runner is the boundary where the operator's site credentials meet the
@@ -258,7 +258,7 @@ describe('exploration runner sign-in binding', () => {
       return original(request);
     };
 
-    await runner(execution(), task('task_mine'));
+    const result = await runner(execution(), task('task_mine'));
 
     assert.deepEqual(observed, [
       {
@@ -268,5 +268,91 @@ describe('exploration runner sign-in binding', () => {
         authRequired: true,
       },
     ]);
+
+    // The report is metadata only: the page itself stays on the stream.
+    assert.equal(result.report.taskId, 'task_mine');
+    assert.equal(result.report.attempt, 1);
+    assert.equal(result.report.startUrl, 'https://site.invalid/');
+    assert.equal(result.report.pageCount, 1);
+    assert.equal(result.report.totals.authRequiredPages, 1);
+    assert.equal(result.report.totals.pagesVisited, 1);
+    assert.equal(result.report.pageDigest, digestPages([{ sequence: 1, url: 'https://site.invalid/private' }]));
+    assert.match(result.report.artifactDir ?? '', /task_mine$/);
+  });
+
+  it('digests the deduplicated page set the control plane actually stores', async () => {
+    const { worker } = fakeWorker();
+    const runner = createExplorationRunner(worker, { artifactRoot: 'C:/runs' });
+
+    const original = worker.explore;
+    worker.explore = async (request: ExplorationRequest): Promise<ExplorationOutcome> => {
+      const base: PageObservation = {
+        url: 'https://site.invalid/a',
+        requestedUrl: 'https://site.invalid/a',
+        depth: 0,
+        httpStatus: 200,
+        title: 'A',
+        fingerprint: 'sha256:a',
+        duplicateOf: null,
+        linksFound: 1,
+        linksQueued: 0,
+        transactions: 0,
+        durationMs: 5,
+        observedAt: 1,
+        error: null,
+        authRequired: false,
+      };
+      request.onPage?.(base, 1);
+      request.onPage?.({ ...base, observedAt: 2, title: 'A (revisited)' }, 2);
+      request.onPage?.({ ...base, url: 'https://site.invalid/b' }, 3);
+      return original(request);
+    };
+
+    const { report } = await runner(execution(), task('task_mine'));
+
+    // One row per URL: the later observation of `/a` supersedes the first,
+    // matching the server's `(task_id, url)` upsert.
+    assert.equal(report.pageCount, 2);
+    assert.equal(
+      report.pageDigest,
+      digestPages([
+        { sequence: 2, url: 'https://site.invalid/a' },
+        { sequence: 3, url: 'https://site.invalid/b' },
+      ]),
+    );
+  });
+
+  it('builds the report even when no caller subscribed to page events', async () => {
+    const { worker } = fakeWorker();
+    const runner = createExplorationRunner(worker, { artifactRoot: 'C:/runs' });
+
+    const original = worker.explore;
+    worker.explore = async (request: ExplorationRequest): Promise<ExplorationOutcome> => {
+      request.onPage?.(
+        {
+          url: 'https://site.invalid/only',
+          requestedUrl: 'https://site.invalid/only',
+          depth: 0,
+          httpStatus: 200,
+          title: 'Only',
+          fingerprint: 'sha256:only',
+          duplicateOf: null,
+          linksFound: 0,
+          linksQueued: 0,
+          transactions: 0,
+          durationMs: 1,
+          observedAt: 1,
+          error: null,
+          authRequired: false,
+        },
+        1,
+      );
+      return original(request);
+    };
+
+    const { report } = await runner(execution(), task('task_mine'));
+
+    assert.equal(report.pageCount, 1);
+    assert.equal(report.pageDigest, digestPages([{ sequence: 1, url: 'https://site.invalid/only' }]));
   });
 });

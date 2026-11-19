@@ -8,7 +8,6 @@ import type {
 } from '@luxray/shared';
 import {
   API_REPORTS_GROUP,
-  API_RESULTS_GROUP,
   KafkaPublisher,
   KafkaSubscriber,
   STREAM_TOPIC_LIST,
@@ -34,7 +33,6 @@ export class StreamBridge implements StreamTransport, OnModuleDestroy {
   private readonly logger = new Logger(StreamBridge.name);
   private publisher: StreamPublisher | null = null;
   private reportSubscriber: StreamSubscriber | null = null;
-  private resultSubscriber: StreamSubscriber | null = null;
   private consuming = false;
 
   constructor(@Inject(CONFIG) private readonly config: AppConfig) {}
@@ -44,7 +42,7 @@ export class StreamBridge implements StreamTransport, OnModuleDestroy {
   }
 
   /**
-   * Connects the producer and starts both consumers.
+   * Connects the producer and starts the consumer.
    *
    * Throws when the broker is unreachable: a control plane that silently keeps
    * running without its transport would accept work no agent can ever see.
@@ -63,8 +61,10 @@ export class StreamBridge implements StreamTransport, OnModuleDestroy {
     };
 
     const publisher = new KafkaPublisher(streamConfig, logger);
+    // One consumer for one topic. Pages and completions are keyed by task, so a
+    // single subscription is also what guarantees a page written before its
+    // report is applied before it.
     const reports = new KafkaSubscriber(streamConfig, API_REPORTS_GROUP, { logger });
-    const results = new KafkaSubscriber(streamConfig, API_RESULTS_GROUP, { logger });
 
     try {
       // Topics first: subscribing to a topic the broker has not created yet is
@@ -72,28 +72,31 @@ export class StreamBridge implements StreamTransport, OnModuleDestroy {
       await ensureTopics(streamConfig, STREAM_TOPIC_LIST, logger);
       await publisher.connect();
       await reports.connect();
-      await results.connect();
 
       await reports.subscribe([STREAM_TOPICS.reports], async (message) => {
-        const envelope = decodeEnvelope<AgentTaskClientMessage>(message.value, 'report');
-        await handlers.onReport(envelope);
-      });
-      await results.subscribe([STREAM_TOPICS.results], async (message) => {
-        const envelope = decodeEnvelope<CrawlPageResult>(message.value, 'result');
-        await handlers.onResult(envelope);
+        const envelope = decodeEnvelope<AgentTaskClientMessage | CrawlPageResult>(
+          message.value,
+          ['report', 'result'],
+        );
+        // The topic carries two kinds; only the envelope says which one. Agent
+        // commands keep the `report` kind so older records stay readable.
+        if (envelope.kind === 'result') {
+          await handlers.onResult(envelope as StreamEnvelope<CrawlPageResult>);
+          return;
+        }
+        await handlers.onReport(envelope as StreamEnvelope<AgentTaskClientMessage>);
       });
     } catch (error) {
-      await Promise.allSettled([publisher.disconnect(), reports.disconnect(), results.disconnect()]);
+      await Promise.allSettled([publisher.disconnect(), reports.disconnect()]);
       throw error;
     }
 
     this.publisher = publisher;
     this.reportSubscriber = reports;
-    this.resultSubscriber = results;
     this.consuming = true;
     this.logger.log(
       `Stream transport ready on ${streamConfig.brokers.join(', ')} ` +
-        `(topics: ${STREAM_TOPICS.commands}, ${STREAM_TOPICS.reports}, ${STREAM_TOPICS.results}).`,
+        `(topics: ${STREAM_TOPICS.commands}, ${STREAM_TOPICS.reports}, ${STREAM_TOPICS.events}).`,
     );
   }
 
@@ -112,6 +115,21 @@ export class StreamBridge implements StreamTransport, OnModuleDestroy {
       payload: message,
     };
     await this.publish(STREAM_TOPICS.commands, agentId, encodeEnvelope(envelope));
+  }
+
+  /**
+   * Mirror of a stored page for consumers outside this API.
+   *
+   * Published only after PostgreSQL accepted the page, so the mirror never
+   * announces an observation the control plane failed to persist. The original
+   * envelope is reused so the record keeps its producer identity and timestamp.
+   */
+  public async publishResult(envelope: StreamEnvelope<CrawlPageResult>): Promise<void> {
+    await this.publish(
+      STREAM_TOPICS.results,
+      envelope.payload.taskId,
+      encodeEnvelope(envelope),
+    );
   }
 
   /** Mirror of a durable lifecycle change, for consumers outside this API. */
@@ -138,10 +156,8 @@ export class StreamBridge implements StreamTransport, OnModuleDestroy {
   public async onModuleDestroy(): Promise<void> {
     const publisher = this.publisher;
     const reports = this.reportSubscriber;
-    const results = this.resultSubscriber;
     this.publisher = null;
     this.reportSubscriber = null;
-    this.resultSubscriber = null;
     this.consuming = false;
 
     // Draining the producer first means a completion published just before
@@ -150,7 +166,6 @@ export class StreamBridge implements StreamTransport, OnModuleDestroy {
     await Promise.allSettled([
       publisher?.disconnect() ?? Promise.resolve(),
       reports?.disconnect() ?? Promise.resolve(),
-      results?.disconnect() ?? Promise.resolve(),
     ]);
   }
 }

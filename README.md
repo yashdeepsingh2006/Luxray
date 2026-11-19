@@ -164,6 +164,8 @@ works) and require a bearer token whose subject is a member of the workspace.
 | `GET` | `/:taskId` | viewer | Task detail with recent history |
 | `GET` | `/:taskId/events` | viewer | Full event history |
 | `GET` | `/:taskId/checkpoints` | viewer | Checkpoint records, newest first |
+| `GET` | `/:taskId/pages` | viewer | Page observations streamed during the crawl |
+| `GET` | `/:taskId/report` | viewer | The structured report stored with the completion, or `null` |
 | `POST` | `/:taskId/cancel` | member | Cancel and fence out the agent |
 | `POST` | `/:taskId/pause` | member | Pause and release the lease |
 | `POST` | `/:taskId/resume` | member | Return a paused task to the queue |
@@ -232,9 +234,16 @@ against the leased row before applying it.
 | Topic | Direction | Key | Contents |
 | --- | --- | --- | --- |
 | `luxray.agent.commands` | server → agent | `agentId` | Offers, cancels, pauses, renewals, nacks |
-| `luxray.agent.reports` | agent → server | `taskId` | Ack, progress, checkpoint, complete, fail |
-| `luxray.crawl.results` | agent → server | `taskId` | One record per observed page, while the crawl runs |
+| `luxray.agent.reports` | agent → server | `taskId` | Page observations, then ack, progress, checkpoint, complete, fail |
+| `luxray.crawl.results` | server → subscribers | `taskId` | Mirror of each page observation, published only after it is stored |
 | `luxray.tasks.events` | server → subscribers | `taskId` | Mirror of the durable lifecycle log |
+
+Pages share the report topic on purpose. Both are keyed by `taskId`, so a
+task's pages and the completion that closes the same attempt land in one
+partition and keep their order: the control plane applies every page before the
+report. The mirror on `luxray.crawl.results` is a separate statement of fact,
+published after PostgreSQL accepted the row, so it can never announce an
+observation the control plane failed to persist.
 
 Every record is an envelope (`envelope: 1`, `kind`, `agentId`, `workspaceId`,
 `sentAt`, `payload`) so a consumer can reject a message delivered to the wrong
@@ -268,6 +277,34 @@ keeps working until the lease expires, and the sweep decides whether to requeue
 or fail the task. The Postgres lease remains the only thing that decides who may
 run, so two executions of one task are impossible even if both consume the same
 command.
+
+**Structured completion report.** `task.complete` carries an optional `report`
+describing the crawl: version, task id, attempt, start URL, timings, the limits
+the run obeyed, totals (`pagesVisited`, `pagesFailed`, `duplicatePages`,
+`authRequiredPages`, `transactionsCaptured`, `linksDiscovered`,
+`frontierRemaining`), an authentication summary, and the artifact directory.
+The report is metadata only. Page rows stay in `exploration_task_pages` and on
+the stream; `pageCount` plus `pageDigest` (`sha256:<hex>` over
+`sequence:url` lines for the deduplicated page set) identify them.
+
+The report is written in the same transaction as the `COMPLETED` transition, so
+a task cannot be completed without its report and a report cannot exist for a
+task that did not complete. A redelivered completion carrying the same digest
+and count is a no-op; the same attempt with a different page set is a
+contradiction and is rejected with `409` (`LEASE_CONFLICT` over Kafka). The
+report crosses a trust boundary, so it is rebuilt field by field: unknown keys
+are rejected, `attempt` must be current, `taskId` and `startUrl` must match the
+stored task, auth URLs that embed credentials are refused, and the serialized
+form is capped at 64 KB. Failures keep `task.fail`; they never carry a report.
+
+**Dashboard task view.** The web app links each assigned task to
+`/tasks/:taskId`, which reads the task, its report, and its stored pages from
+the endpoints above. The report renders as metadata (totals, executed limits,
+authentication summary, digest, artifact directory) and the pages render in
+visit order exactly as the agent streamed them. The view polls while a task is
+in flight. A task without a report says so explicitly instead of looking empty,
+and a failed or cancelled run shows the pages it managed to store without
+pretending it produced a report.
 
 Kafka is required. With no broker on `KAFKA_BROKERS` (default
 `127.0.0.1:9092`), the API refuses to start with `StreamUnavailableError`, and
@@ -394,6 +431,12 @@ The command waits 90 seconds for the API to hand it the task it just created;
 after that handoff, the crawl runs until it finishes or until `--max-job-ms`. A
 slow site is not an error: a run that took two minutes is reported as the run it
 was, with its real duration and page count.
+
+When the crawl succeeds, the completion frame carries the structured report and
+the API stores it atomically with the `COMPLETED` status. Pages streamed during
+the run arrive first on the same task-keyed partition, so the report's
+`pageCount` and `pageDigest` always describe rows that are already stored. Read
+it back with `GET /v1/workspaces/:workspaceId/tasks/:taskId/report`.
 
 #### Signing in to a site
 

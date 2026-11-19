@@ -24,6 +24,27 @@ describe('stream envelope', () => {
     );
   });
 
+  it('accepts either kind when a topic deliberately carries both', () => {
+    const result = {
+      ...envelope,
+      agentId: 'agent_1',
+      kind: 'result' as const,
+      payload: { taskId: 'task_1', sequence: 1 },
+    };
+
+    const decoded = decodeEnvelope<{ sequence: number }>(
+      encodeEnvelope(result),
+      ['report', 'result'],
+    );
+    assert.equal(decoded.kind, 'result');
+    assert.equal(decoded.payload.sequence, 1);
+
+    assert.throws(
+      () => decodeEnvelope(encodeEnvelope(envelope), ['report', 'result']),
+      /Expected a report or result record, got task/,
+    );
+  });
+
   it('rejects anything it cannot fully trust', () => {
     const cases: Array<[unknown, RegExp]> = [
       ['not json', /not JSON/],

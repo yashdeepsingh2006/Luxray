@@ -10,6 +10,7 @@ import type {
   AgentTaskProgressMessage,
   AgentTaskRenewMessage,
   AgentTaskRenewedMessage,
+  ExplorationReport,
   ExplorationTask,
 } from '@luxray/shared';
 import { runTestJob } from './test-job.js';
@@ -30,14 +31,25 @@ export interface JobExecutionContext {
 }
 
 /**
+ * What an exploration run hands back.
+ *
+ * The summary is free-form and lands in the task history; the report is the
+ * typed outcome and rides in the completion frame, so the control plane stores
+ * it atomically with the COMPLETED status.
+ */
+export interface ExplorationJobResult {
+  readonly summary: Record<string, unknown>;
+  readonly report: ExplorationReport;
+}
+
+/**
  * Executes one `EXPLORATION` job. Injected rather than imported so the executor
  * keeps no browser dependency: the CLI supplies the isolated browser worker.
- * Resolving with a summary records it in the task history.
  */
 export type ExplorationJobRunner = (
   execution: JobExecutionContext,
   task: ExplorationTask,
-) => Promise<Record<string, unknown>>;
+) => Promise<ExplorationJobResult>;
 
 export type JobOutcome = 'completed' | 'failed' | 'stopped';
 
@@ -418,14 +430,21 @@ export class TaskExecutor {
         }
 
         const startedAt = this.now();
-        const summary = await this.explorationRunner(this.jobContext(job), job.offer.task);
+        const { summary, report } = await this.explorationRunner(
+          this.jobContext(job),
+          job.offer.task,
+        );
         if (job.stopReason !== null) return;
 
-        this.sendCompletion(job, {
-          jobType,
-          durationMs: this.now() - startedAt,
-          ...summary,
-        });
+        this.sendCompletion(
+          job,
+          {
+            jobType,
+            durationMs: this.now() - startedAt,
+            ...summary,
+          },
+          report,
+        );
         this.logger.info(
           `Exploration task ${job.taskId} completed in ${this.now() - startedAt}ms.`,
         );
@@ -452,13 +471,18 @@ export class TaskExecutor {
     }
   }
 
-  private sendCompletion(job: ActiveJob, summary: Record<string, unknown>): void {
+  private sendCompletion(
+    job: ActiveJob,
+    summary: Record<string, unknown>,
+    report?: ExplorationReport,
+  ): void {
     const message: AgentTaskCompleteMessage = {
       ...this.base(),
       type: 'task.complete',
       taskId: job.taskId,
       leaseId: job.leaseId,
       summary,
+      ...(report ? { report } : {}),
     };
     if (!this.send(message)) {
       // Silently claiming success while the report never left the process is

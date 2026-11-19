@@ -582,7 +582,21 @@ export default function AgentDetailPage() {
                       {tasks.map((task) => (
                         <tr key={task.id} className="hover:bg-zinc-900/30 transition-colors">
                           <td className="py-3.5 px-4 font-medium text-white font-sans">
-                            {task.name}
+                            <Link
+                              href={`/tasks/${encodeURIComponent(task.id)}${
+                                activeWorkspaceId
+                                  ? `?workspace=${encodeURIComponent(activeWorkspaceId)}&agent=${encodeURIComponent(agent.id)}`
+                                  : `?agent=${encodeURIComponent(agent.id)}`
+                              }`}
+                              className="inline-flex items-center gap-1.5 hover:text-emerald-400 transition-colors group"
+                            >
+                              <span>{task.name}</span>
+                              <BootstrapIcon
+                                name="arrow-right"
+                                size={11}
+                                className="text-zinc-600 group-hover:text-emerald-400 shrink-0"
+                              />
+                            </Link>
                           </td>
                           <td className="py-3.5 px-4 text-zinc-300 truncate max-w-xs" title={task.startUrl}>
                             {task.startUrl}

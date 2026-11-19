@@ -269,6 +269,7 @@ describe('TaskStream', () => {
 
     const page: CrawlPageResult = {
       taskId: 'task_5',
+      attempt: 1,
       sequence: 2,
       url: 'https://site.invalid/pricing',
       depth: 1,
@@ -288,7 +289,7 @@ describe('TaskStream', () => {
     await stream.flush();
 
     const record = publisher.records.at(-1);
-    assert.equal(record?.topic, STREAM_TOPICS.results);
+    assert.equal(record?.topic, STREAM_TOPICS.reports);
     assert.equal(record?.key, 'task_5');
     const decoded = JSON.parse(record?.value ?? '{}') as StreamEnvelope<CrawlPageResult>;
     assert.equal(decoded.kind, 'result');

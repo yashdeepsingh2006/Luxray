@@ -13,8 +13,15 @@ export function encodeEnvelope<T>(envelope: StreamEnvelope<T>): string {
  * A malformed record is a protocol error, never a partially usable message:
  * acting on half an offer would be worse than dropping it, because the durable
  * offer stays in the task row and is replayed on the next connection.
+ *
+ * `expected` may name several kinds when a topic deliberately carries more than
+ * one. Page results share the report topic so a task's pages and its completion
+ * stay in one partition order; the caller dispatches on the returned kind.
  */
-export function decodeEnvelope<T>(raw: string, expected?: StreamKind): StreamEnvelope<T> {
+export function decodeEnvelope<T>(
+  raw: string,
+  expected?: StreamKind | readonly StreamKind[],
+): StreamEnvelope<T> {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -35,8 +42,13 @@ export function decodeEnvelope<T>(raw: string, expected?: StreamKind): StreamEnv
   if (typeof kind !== 'string' || !KINDS.includes(kind as StreamKind)) {
     throw new StreamProtocolError(`Unknown stream kind: ${String(kind)}.`);
   }
-  if (expected !== undefined && kind !== expected) {
-    throw new StreamProtocolError(`Expected a ${expected} record, got ${kind}.`);
+  if (expected !== undefined) {
+    const allowed = typeof expected === 'string' ? [expected] : expected;
+    if (!allowed.includes(kind as StreamKind)) {
+      throw new StreamProtocolError(
+        `Expected a ${allowed.join(' or ')} record, got ${kind}.`,
+      );
+    }
   }
 
   const agentId = record['agentId'];
