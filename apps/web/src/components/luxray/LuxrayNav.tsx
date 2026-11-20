@@ -2,12 +2,16 @@
 
 import Link from "next/link";
 import { BootstrapIcon } from "@/components/common/BootstrapIcon";
+import { useDashboardSession } from "@/lib/dashboard-session";
 
 interface LuxrayNavProps {
   onStartCapture: () => void;
 }
 
 export function LuxrayNav({ onStartCapture }: LuxrayNavProps) {
+  const { session } = useDashboardSession();
+  const isAdmin = session?.user.isAdmin === true;
+
   const navLinks = [
     { label: "Core Engines", href: "#engines" },
     { label: "Agents", href: "#agents" },
@@ -49,6 +53,15 @@ export function LuxrayNav({ onStartCapture }: LuxrayNavProps) {
 
       {/* CTA Button */}
       <div className="flex items-center gap-3">
+        {isAdmin ? (
+          <Link
+            href="/admin"
+            className="flex items-center gap-2 px-3.5 py-2 rounded-full bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-400/30 text-emerald-300 hover:text-white text-xs font-mono transition-all focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+          >
+            <BootstrapIcon name="shield-check" size={14} />
+            <span>Admin</span>
+          </Link>
+        ) : null}
         <a
           href="https://github.com"
           target="_blank"

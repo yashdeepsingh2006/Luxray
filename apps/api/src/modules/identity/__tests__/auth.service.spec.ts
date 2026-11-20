@@ -86,4 +86,74 @@ describe('AuthService.register', () => {
     // Nothing may be persisted when the feature is off.
     expect(await identity.findUserByEmail('closed@example.com')).toBeNull();
   });
+
+  it('marks a configured administrator on the session', async () => {
+    const { service } = build({ adminEmails: ['boss@example.com'] });
+
+    const result = await service.register({
+      email: 'Boss@Example.com',
+      password: 'correct-horse-battery',
+    });
+
+    expect(result.user.isAdmin).toBe(true);
+  });
+
+  it('does not mark an ordinary account as administrator', async () => {
+    const { service } = build({ adminEmails: ['boss@example.com'] });
+
+    const result = await service.register({
+      email: 'ordinary@example.com',
+      password: 'correct-horse-battery',
+    });
+
+    expect(result.user.isAdmin).toBe(false);
+  });
+});
+
+describe('AuthService.login', () => {
+  it('carries the administrator flag from configuration', async () => {
+    const { service } = build({ adminEmails: ['boss@example.com'] });
+    await service.register({ email: 'boss@example.com', password: 'correct-horse-battery' });
+
+    const login = await service.login({
+      email: 'boss@example.com',
+      password: 'correct-horse-battery',
+    });
+
+    expect(login.user.isAdmin).toBe(true);
+  });
+
+  it('rejects a disabled account after verifying its password', async () => {
+    const { identity, service } = build();
+    await service.register({ email: 'gone@example.com', password: 'correct-horse-battery' });
+    const stored = await identity.findUserByEmail('gone@example.com');
+
+    await identity.createUser({ ...stored!, disabledAt: Date.now() });
+
+    await expect(
+      service.login({ email: 'gone@example.com', password: 'correct-horse-battery' }),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+  });
+
+  it('does not reveal a disabled account to a wrong password', async () => {
+    const { identity, service } = build();
+    await service.register({ email: 'gone@example.com', password: 'correct-horse-battery' });
+    const stored = await identity.findUserByEmail('gone@example.com');
+    await identity.createUser({ ...stored!, disabledAt: Date.now() });
+
+    await expect(
+      service.login({ email: 'gone@example.com', password: 'wrong-password' }),
+    ).rejects.toMatchObject({ status: 401 });
+  });
+});
+
+describe('AuthService.currentUser', () => {
+  it('derives the administrator flag on every read', () => {
+    const { service } = build({ adminEmails: ['boss@example.com'] });
+
+    expect(service.currentUser({ id: 'usr_1', email: 'boss@example.com' }).user.isAdmin).toBe(true);
+    expect(service.currentUser({ id: 'usr_2', email: 'other@example.com' }).user.isAdmin).toBe(
+      false,
+    );
+  });
 });

@@ -59,6 +59,7 @@ describe('WorkspaceAccessGuard', () => {
       email: 'alpha@example.com',
       passwordHash: 'irrelevant',
       createdAt: Date.now(),
+      disabledAt: null,
     });
     await identity.createWorkspace({
       id: WORKSPACE,

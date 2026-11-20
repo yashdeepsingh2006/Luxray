@@ -22,7 +22,7 @@ export class PostgresIdentityRepository implements IdentityRepository {
 
   public async findUserByEmail(email: string): Promise<UserRecord | null> {
     const result = await this.db.query<UserRow>(
-      'SELECT id, email, password_hash, created_at FROM users WHERE lower(email) = lower($1)',
+      'SELECT id, email, password_hash, created_at, disabled_at FROM users WHERE lower(email) = lower($1)',
       [email],
     );
     const row = result.rows[0];
@@ -31,7 +31,7 @@ export class PostgresIdentityRepository implements IdentityRepository {
 
   public async findUserById(id: string): Promise<UserRecord | null> {
     const result = await this.db.query<UserRow>(
-      'SELECT id, email, password_hash, created_at FROM users WHERE id = $1',
+      'SELECT id, email, password_hash, created_at, disabled_at FROM users WHERE id = $1',
       [id],
     );
     const row = result.rows[0];
@@ -40,10 +40,10 @@ export class PostgresIdentityRepository implements IdentityRepository {
 
   public async createUser(user: UserRecord): Promise<UserRecord> {
     const result = await this.db.query<UserRow>(
-      `INSERT INTO users (id, email, password_hash, created_at)
-       VALUES ($1, $2, $3, $4)
-       RETURNING id, email, password_hash, created_at`,
-      [user.id, user.email, user.passwordHash, user.createdAt],
+      `INSERT INTO users (id, email, password_hash, created_at, disabled_at)
+       VALUES ($1, $2, $3, $4, $5)
+       RETURNING id, email, password_hash, created_at, disabled_at`,
+      [user.id, user.email, user.passwordHash, user.createdAt, user.disabledAt],
     );
     const row = result.rows[0];
     if (!row) throw new Error('Failed to persist user.');

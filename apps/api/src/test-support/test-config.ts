@@ -40,6 +40,7 @@ export function testConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     heartbeatTimeoutMs: 30_000,
     allowRegistration: true,
     registrationLimitPerHour: 10,
+    adminEmails: [],
     taskLeaseTtlSeconds: 300,
     stream: testStreamConfig(),
     isProduction: false,

@@ -81,6 +81,25 @@ describe('loadConfig', () => {
     );
   });
 
+  it('normalizes the admin allow-list', () => {
+    const config = loadConfig({
+      ...baseEnv,
+      ADMIN_EMAILS: ' Ada@Example.com , ops@luxray.dev,ada@example.com ',
+    });
+
+    expect(config.adminEmails).toEqual(['ada@example.com', 'ops@luxray.dev']);
+  });
+
+  it('defaults the admin allow-list to empty', () => {
+    expect(loadConfig({ ...baseEnv }).adminEmails).toEqual([]);
+  });
+
+  it('rejects malformed admin emails', () => {
+    expect(() =>
+      loadConfig({ ...baseEnv, ADMIN_EMAILS: 'ok@example.com,not-an-email' }),
+    ).toThrow(/ADMIN_EMAILS/);
+  });
+
   it('reports every problem at once', () => {
     try {
       loadConfig({} as NodeJS.ProcessEnv);

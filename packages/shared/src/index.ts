@@ -878,6 +878,12 @@ export type WorkspaceRole = 'owner' | 'admin' | 'member' | 'viewer';
 export interface AuthUser {
   readonly id: string;
   readonly email: string;
+  /**
+   * True when the account's email is listed in the deployment's
+   * `ADMIN_EMAILS`. Derived from configuration on every session, never from a
+   * client assertion or a stored role.
+   */
+  readonly isAdmin: boolean;
 }
 
 export interface AuthWorkspaceSummary {
@@ -908,6 +914,149 @@ export interface RegisterRequest {
 
 /** Registration signs the new account in, so the shape matches login. */
 export type RegisterResponse = LoginResponse;
+
+/**
+ * Identity of the holder of a valid access token. Used by the dashboard to
+ * refresh admin status without forcing a new sign-in when the deployment's
+ * `ADMIN_EMAILS` changes.
+ */
+export interface AuthMeResponse {
+  readonly user: AuthUser;
+}
+
+/* ========================================================================== */
+/* Platform Administration Contracts                                          */
+/* ========================================================================== */
+
+export type PlatformNotificationTone = 'info' | 'success' | 'warning' | 'critical';
+
+export const PLATFORM_NOTIFICATION_TONES: readonly PlatformNotificationTone[] = [
+  'info',
+  'success',
+  'warning',
+  'critical',
+];
+
+/**
+ * A site-wide announcement. Only notifications that are active and inside
+ * their optional time window are shown on the dashboard homepage.
+ */
+export interface PlatformNotification {
+  readonly id: string;
+  readonly title: string;
+  readonly body: string;
+  readonly tone: PlatformNotificationTone;
+  readonly isActive: boolean;
+  /** Epoch milliseconds; null means "no start bound". */
+  readonly startsAt: number | null;
+  /** Epoch milliseconds; null means "no end bound". */
+  readonly endsAt: number | null;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export interface PublicNotificationsResponse {
+  readonly notifications: readonly PlatformNotification[];
+}
+
+/** One account as seen by platform administration. */
+export interface AdminUserSummary {
+  readonly id: string;
+  readonly email: string;
+  readonly createdAt: number;
+  readonly disabledAt: number | null;
+  readonly workspaceCount: number;
+  /** Derived from the deployment's ADMIN_EMAILS, not stored on the row. */
+  readonly isAdmin: boolean;
+}
+
+export interface AdminUserListResponse {
+  readonly users: readonly AdminUserSummary[];
+  readonly total: number;
+}
+
+export interface AdminSetUserDisabledRequest {
+  readonly disabled: boolean;
+}
+
+export interface AdminUserResponse {
+  readonly user: AdminUserSummary;
+}
+
+export interface AdminNotificationInput {
+  readonly title: string;
+  readonly body: string;
+  readonly tone: PlatformNotificationTone;
+  readonly isActive?: boolean;
+  readonly startsAt?: number | null;
+  readonly endsAt?: number | null;
+}
+
+export type AdminNotificationUpdateRequest = Partial<AdminNotificationInput>;
+
+export interface AdminNotificationsResponse {
+  readonly notifications: readonly PlatformNotification[];
+}
+
+export interface AdminNotificationResponse {
+  readonly notification: PlatformNotification;
+}
+
+export interface AdminDeletedResponse {
+  readonly deleted: boolean;
+}
+
+export interface AdminReportRange {
+  readonly from: number;
+  readonly to: number;
+  readonly days: number;
+}
+
+export interface AdminReportTotals {
+  readonly users: number;
+  readonly newUsers: number;
+  readonly disabledUsers: number;
+  readonly workspaces: number;
+  readonly agents: number;
+  readonly connectedAgents: number;
+  readonly tasks: number;
+  readonly completedTasks: number;
+  readonly failedTasks: number;
+  readonly pagesObserved: number;
+  readonly pagesWithErrors: number;
+  readonly authRequiredPages: number;
+  readonly transactions: number;
+  readonly openApiSpecs: number;
+  readonly openApiEndpoints: number;
+}
+
+export interface AdminReportStatusSlice {
+  readonly status: string;
+  readonly count: number;
+}
+
+export interface AdminReportDailyPoint {
+  /** UTC calendar day, `YYYY-MM-DD`. */
+  readonly date: string;
+  readonly tasks: number;
+  readonly pages: number;
+}
+
+export interface AdminReportWorkspaceSlice {
+  readonly workspaceId: string;
+  readonly name: string;
+  readonly tasks: number;
+  readonly pages: number;
+}
+
+/** Aggregates over a closed time range. Every number comes from stored rows. */
+export interface AdminBusinessReport {
+  readonly range: AdminReportRange;
+  readonly totals: AdminReportTotals;
+  readonly taskStatusBreakdown: readonly AdminReportStatusSlice[];
+  readonly daily: readonly AdminReportDailyPoint[];
+  readonly topWorkspaces: readonly AdminReportWorkspaceSlice[];
+}
 
 /* ========================================================================== */
 /* Exploration Task Contracts                                                 */

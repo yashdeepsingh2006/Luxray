@@ -149,6 +149,61 @@ for adding someone to an existing workspace:
 Owners and admins can register and revoke agents. Members can register.
 Viewers can only list.
 
+### Platform administration
+
+Administrator identity comes from the deployment, not from the database. Set
+`ADMIN_EMAILS` to a comma-separated list of addresses; each is trimmed and
+compared case-insensitively against the email in the signed-in account's token:
+
+```bash
+ADMIN_EMAILS=you@example.com,teammate@example.com
+```
+
+Every session carries `user.isAdmin`, and `GET /v1/auth/me` re-derives it, so
+editing the list takes effect on the next sign-in or page load without a
+migration. No workspace role grants platform administration, and no column
+stores it.
+
+The dashboard exposes the console at `/admin`; the link appears in the hero
+navigation only for administrators. A signed-in account that is not listed sees
+the same 404 page as an unknown URL, and the API answers `404` — not `403` — on
+every administrative route, so the surface is not discoverable by probing.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/v1/admin/users?search=&limit=&offset=` | Account directory with workspace counts |
+| `POST` | `/v1/admin/users/:userId/status` | `{ "disabled": true \| false }` |
+| `GET` | `/v1/admin/notifications` | All announcements, including paused ones |
+| `POST` | `/v1/admin/notifications` | Publish `{ title, body, tone, isActive?, startsAt?, endsAt? }` |
+| `POST` | `/v1/admin/notifications/:id` | Update any supplied field |
+| `POST` | `/v1/admin/notifications/:id/delete` | Delete |
+| `GET` | `/v1/admin/reports?from=&to=` | Aggregates over a closed range of UTC days |
+| `GET` | `/v1/notifications/active` | Public: active announcements inside their window |
+
+Mutations are `POST` because the dashboard's CORS policy allows only
+`GET, POST, DELETE, OPTIONS`; a `PATCH` would need the browser preflight to
+succeed first.
+
+Disabling an account sets `users.disabled_at`. Login rejects it after verifying
+the password (so a wrong password still answers `401`), and every authenticated
+route re-reads the row: an existing token loses access on its next request.
+Administrators cannot disable themselves. Re-enabling clears the timestamp and
+restores the account; nothing else about its data changes.
+
+Notifications are platform-wide rows with a tone (`info`, `success`, `warning`,
+`critical`), an active flag, and an optional `[startsAt, endsAt)` window in epoch
+milliseconds. The homepage banner reads `/v1/notifications/active` without a
+token and remembers dismissals per notification id in `localStorage`; a failed
+read renders nothing rather than an error.
+
+The business report is SQL aggregation only: accounts, new and disabled
+accounts, workspaces, agents and connected agents, tasks by status, pages and
+page errors, auth-required pages, captured transactions, and generated OpenAPI
+specifications and endpoint counts. The range defaults to the last 30 days and
+may not exceed 366; a reversed range answers `400`. Whole-platform figures
+(accounts, workspaces, agents) are labelled "all time" in the dashboard, and the
+rest are limited to the selected range.
+
 ### Exploration tasks
 
 The cloud-side task control plane. PostgreSQL is the durable source of truth;
@@ -455,6 +510,16 @@ second page rendered from the same template is recorded as a duplicate and its
 links are not followed. Scope is enforced on every discovered link, not just the
 start URL; known cloud metadata endpoints are refused outright.
 
+An API-first host answers with JSON rather than HTML, so a page it returns has no
+anchors. For a `document` navigation whose content type is JSON, the crawler mines
+the payload for absolute and root-relative URLs and queues them like any other
+link; URI templates (`/users/{id}`) and strings containing whitespace are rejected
+because they are patterns or prose, not resources. JSON pages are fingerprinted by
+content hash instead of DOM structure, since Chromium renders every JSON response
+with the same viewer markup; two different payloads are therefore two pages, not
+duplicates. Requesting `https://api.github.com/` with `explore` exercises this
+path.
+
 Artifacts are written to `<out>/<taskId>/` as `run.json` (summary and limits),
 `pages.json` (one entry per visit, including duplicates and failures), and
 `transactions.json` (captured requests and responses). Credential-bearing
@@ -478,6 +543,16 @@ OpenAPI 3.1.0 documents, stored in the same transaction and downloadable as JSON
 or YAML. Read the report back with
 `GET /v1/workspaces/:workspaceId/tasks/:taskId/report` and the specification
 with `GET /v1/workspaces/:workspaceId/tasks/:taskId/openapi`.
+
+The two documents share a 768 KiB transport budget, because a completion frame
+has to fit in one Kafka record. A larger pair is omitted whole rather than
+truncated: the API still stores the counts and the omission reason, the
+dashboard says the files are too large to transfer, and the download endpoint
+answers `409` instead of serving a file that claims to describe an API it does
+not. The complete files are only on the agent's disk, in
+`<out>/<taskId>/openapi.json` and `openapi.yaml`. A large crawl of a real API is
+expected to hit this path; `https://api.github.com/` at 25 pages produces about
+1.1 MB.
 
 #### Signing in to a site
 

@@ -1,6 +1,7 @@
 "use client";
 
 import { LuxrayNav } from "./LuxrayNav";
+import { PlatformBanner } from "./PlatformBanner";
 import { HeroTypography } from "./HeroTypography";
 import { TargetConsoleCard } from "./TargetConsoleCard";
 import { LetterGlitchBackground } from "./LetterGlitchBackground";
@@ -62,6 +63,7 @@ export function LuxrayHero({
           {/* Top Navigation */}
           <div className="animate-in fade-in slide-in-from-top-4 duration-700">
             <LuxrayNav onStartCapture={onInspectClick} />
+            <PlatformBanner />
           </div>
 
           {/* Center & Lower Viewport Layout */}

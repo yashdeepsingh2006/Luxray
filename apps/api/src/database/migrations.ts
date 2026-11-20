@@ -365,6 +365,53 @@ export const MIGRATIONS: readonly Migration[] = [
         ON exploration_task_openapi_specs (workspace_id, task_id, attempt DESC);
     `,
   },
+  {
+    id: '008_platform_administration',
+    sql: `
+      -- Disabling is an account-level state, separate from workspace roles: a
+      -- disabled account cannot sign in or pass any authenticated request, no
+      -- matter which workspace it belongs to.
+      ALTER TABLE users
+        ADD COLUMN disabled_at bigint;
+
+      CREATE INDEX users_disabled_idx
+        ON users (disabled_at)
+        WHERE disabled_at IS NOT NULL;
+
+      -- Platform-wide announcements rendered on the dashboard homepage. The
+      -- optional window lets an operator schedule a banner without a worker.
+      CREATE TABLE platform_notifications (
+        id                 text    PRIMARY KEY,
+        title              text    NOT NULL,
+        body               text    NOT NULL,
+        tone               text    NOT NULL,
+        is_active          boolean NOT NULL DEFAULT true,
+        starts_at          bigint,
+        ends_at            bigint,
+        created_by_user_id text    REFERENCES users(id) ON DELETE SET NULL,
+        created_at         bigint  NOT NULL,
+        updated_at         bigint  NOT NULL,
+        CONSTRAINT platform_notifications_title_chk CHECK (char_length(title) BETWEEN 1 AND 120),
+        CONSTRAINT platform_notifications_body_chk CHECK (char_length(body) BETWEEN 1 AND 2000),
+        CONSTRAINT platform_notifications_tone_chk
+          CHECK (tone IN ('info', 'success', 'warning', 'critical')),
+        CONSTRAINT platform_notifications_window_chk
+          CHECK (starts_at IS NULL OR ends_at IS NULL OR starts_at < ends_at)
+      );
+
+      CREATE INDEX platform_notifications_visibility_idx
+        ON platform_notifications (is_active, created_at DESC);
+
+      -- Business reports aggregate by time without a workspace prefix, so the
+      -- existing workspace-leading indexes do not help these scans.
+      CREATE INDEX exploration_tasks_created_at_idx
+        ON exploration_tasks (created_at DESC);
+      CREATE INDEX exploration_task_pages_observed_at_idx
+        ON exploration_task_pages (observed_at DESC);
+      CREATE INDEX exploration_task_openapi_generated_at_idx
+        ON exploration_task_openapi_specs (generated_at DESC);
+    `,
+  },
 ];
 
 export interface AgentRow {
@@ -392,6 +439,7 @@ export interface UserRow {
   readonly email: string;
   readonly password_hash: string;
   readonly created_at: string | number;
+  readonly disabled_at: string | number | null;
 }
 
 export interface WorkspaceRow {
@@ -413,6 +461,7 @@ export function toUserRecord(row: UserRow): UserRecord {
     email: row.email,
     passwordHash: row.password_hash,
     createdAt: Number(row.created_at),
+    disabledAt: row.disabled_at === null ? null : Number(row.disabled_at),
   };
 }
 

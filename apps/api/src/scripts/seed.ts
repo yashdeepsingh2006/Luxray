@@ -62,6 +62,7 @@ async function main(): Promise<void> {
         email,
         passwordHash: await passwords.hash(password),
         createdAt: Date.now(),
+        disabledAt: null,
       });
       console.log(`Created user ${email}.`);
     } else {

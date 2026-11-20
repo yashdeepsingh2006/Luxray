@@ -137,6 +137,16 @@ const REPORT_DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
  */
 const MAX_OPENAPI_DOCUMENT_BYTES = 900 * 1024;
 const MAX_OPENAPI_TOTAL_BYTES = 1024 * 1024;
+/**
+ * Ceiling for the sizes an omitted specification may report.
+ *
+ * Omitted documents do not travel in the completion frame, so the transport
+ * budget above does not apply to their counts. The only genuine bound is
+ * storage: both counts land in PostgreSQL `integer` columns. A crawl large
+ * enough to exceed this cannot be recorded at all, which is a schema limit
+ * rather than a policy choice, and it is far above any spec a crawl produces.
+ */
+const MAX_OPENAPI_METADATA_BYTES = 2_147_483_647;
 const MAX_OPENAPI_ENDPOINTS = 100_000;
 const MAX_OPENAPI_RELATIONSHIPS = 1_000_000;
 const OPENAPI_KEYS = ['version', 'taskId', 'attempt', 'summary', 'json', 'yaml'] as const;
@@ -1975,25 +1985,35 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
       throw new BadRequestException("openApi.summary.version must be '3.1.0'.");
     }
 
+    const omission = this.normalizeOpenApiOmission(value.omission);
+
+    // When the documents were omitted, no bytes travel in this frame, so the
+    // in-frame budget is irrelevant; the counts are metadata bounded only by
+    // what the storage columns can hold. A message that still carried content
+    // was already rejected above.
+    const documentLimit =
+      omission === null ? MAX_OPENAPI_DOCUMENT_BYTES : MAX_OPENAPI_METADATA_BYTES;
+    const totalLimit =
+      omission === null ? MAX_OPENAPI_TOTAL_BYTES : MAX_OPENAPI_METADATA_BYTES;
+
     const jsonBytes = this.reportInteger(
       value.jsonBytes,
       'openApi.summary.jsonBytes',
       0,
-      MAX_OPENAPI_DOCUMENT_BYTES,
+      documentLimit,
     );
     const yamlBytes = this.reportInteger(
       value.yamlBytes,
       'openApi.summary.yamlBytes',
       0,
-      MAX_OPENAPI_DOCUMENT_BYTES,
+      documentLimit,
     );
-    if (jsonBytes + yamlBytes > MAX_OPENAPI_TOTAL_BYTES) {
+    if (jsonBytes + yamlBytes > totalLimit) {
       throw new BadRequestException(
-        `openApi documents must total at most ${MAX_OPENAPI_TOTAL_BYTES} bytes.`,
+        `openApi documents must total at most ${totalLimit} bytes.`,
       );
     }
 
-    const omission = this.normalizeOpenApiOmission(value.omission);
     if (omission === null && (jsonBytes === 0 || yamlBytes === 0)) {
       throw new BadRequestException(
         'openApi.summary byte counts must be positive when nothing was omitted.',
@@ -2053,7 +2073,7 @@ export class ExplorationTasksService implements OnModuleInit, OnModuleDestroy {
       value.byteLength,
       'openApi.summary.omission.byteLength',
       1,
-      MAX_OPENAPI_DOCUMENT_BYTES * 2,
+      MAX_OPENAPI_METADATA_BYTES,
     );
     if (byteLength <= limitBytes) {
       throw new BadRequestException(

@@ -1,4 +1,5 @@
 export { LuxrayNav } from "./LuxrayNav";
+export { PlatformBanner } from "./PlatformBanner";
 export { HeroTypography } from "./HeroTypography";
 export { TargetConsoleCard } from "./TargetConsoleCard";
 export { LetterGlitchBackground } from "./LetterGlitchBackground";

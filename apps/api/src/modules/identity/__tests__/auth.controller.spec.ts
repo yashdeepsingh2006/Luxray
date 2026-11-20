@@ -8,15 +8,18 @@ import { testConfig } from '../../../test-support/test-config';
 const response: RegisterResponse = {
   accessToken: 'a.b.c',
   expiresAt: 1,
-  user: { id: 'usr_1', email: 'new@example.com' },
+  user: { id: 'usr_1', email: 'new@example.com', isAdmin: false },
   workspaces: [{ id: 'ws_1', name: 'W', role: 'owner' }],
 };
 
 function build(registrationLimitPerHour = 10) {
   const register = jest.fn<Promise<RegisterResponse>, [RegisterRequest]>(async () => response);
-  const authService = { register } as unknown as AuthService;
+  const currentUser = jest.fn((user: { id: string; email: string }) => ({
+    user: { id: user.id, email: user.email, isAdmin: false },
+  }));
+  const authService = { register, currentUser } as unknown as AuthService;
   const limiter = new RegistrationRateLimiter(testConfig({ registrationLimitPerHour }));
-  return { controller: new AuthController(authService, limiter), register };
+  return { controller: new AuthController(authService, limiter), register, currentUser };
 }
 
 describe('AuthController.register', () => {
@@ -62,5 +65,21 @@ describe('AuthController.register', () => {
       const payload = (error as HttpException).getResponse() as { retryAfterSeconds: number };
       expect(payload.retryAfterSeconds).toBeGreaterThan(0);
     }
+  });
+});
+
+describe('AuthController.me', () => {
+  it('returns the identity established by the guard', () => {
+    const { controller, currentUser } = build();
+
+    const result = controller.me({
+      id: 'usr_1',
+      email: 'new@example.com',
+      workspaceId: '',
+      role: 'viewer',
+    });
+
+    expect(result.user).toEqual({ id: 'usr_1', email: 'new@example.com', isAdmin: false });
+    expect(currentUser).toHaveBeenCalledWith(expect.objectContaining({ id: 'usr_1' }));
   });
 });

@@ -51,13 +51,23 @@ export class WorkspaceAccessGuard implements CanActivate {
       throw new UnauthorizedException(`Invalid access token (${reason}).`);
     }
 
+    // Durable account state, not the token, decides whether a session still
+    // works. A disabled account loses every authenticated route at once.
+    const user = await this.identity.findUserById(claims.sub);
+    if (user && user.disabledAt !== null) {
+      throw new ForbiddenException('This account has been disabled.');
+    }
+
     const rawWorkspaceId = request.params['workspaceId'];
     const workspaceId = Array.isArray(rawWorkspaceId) ? rawWorkspaceId[0] : rawWorkspaceId;
     if (!workspaceId) {
       // Identity-only route (e.g. token introspection).
+      if (!user) {
+        throw new UnauthorizedException('Invalid access token (unknown subject).');
+      }
       request.principal = {
-        id: claims.sub,
-        email: claims.email,
+        id: user.id,
+        email: user.email,
         workspaceId: '',
         role: 'viewer',
       };
@@ -84,7 +94,7 @@ export class WorkspaceAccessGuard implements CanActivate {
 
     request.principal = {
       id: claims.sub,
-      email: claims.email,
+      email: user?.email ?? claims.email,
       workspaceId,
       role: membership.role,
     };
@@ -94,7 +104,7 @@ export class WorkspaceAccessGuard implements CanActivate {
   }
 }
 
-function extractBearerToken(header: string | string[] | undefined): string | null {
+export function extractBearerToken(header: string | string[] | undefined): string | null {
   const value = Array.isArray(header) ? header[0] : header;
   if (!value) return null;
 

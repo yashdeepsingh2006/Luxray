@@ -36,6 +36,11 @@ export interface AppConfig {
   readonly allowRegistration: boolean;
   /** Maximum registration attempts accepted per client IP per hour. */
   readonly registrationLimitPerHour: number;
+  /**
+   * Emails that may use the platform administration surface. Normalized to
+   * lowercase. Configuration is the authority: no database role grants admin.
+   */
+  readonly adminEmails: readonly string[];
   /** How long an execution agent may hold a task lease without renewing it. */
   readonly taskLeaseTtlSeconds: number;
   /**
@@ -85,6 +90,48 @@ function parseBoolean(
   if (['0', 'false', 'no', 'off'].includes(normalized)) return false;
   errors.push(`${name} must be one of true/false/1/0/yes/no (received "${value}").`);
   return fallback;
+}
+
+/**
+ * Parses the comma-separated admin allow-list. Emails are case-insensitive and
+ * deduplicated; malformed entries fail startup rather than silently granting
+ * nobody access.
+ */
+export function parseAdminEmails(
+  value: string | undefined,
+  errors: string[],
+): string[] {
+  if (!value || value.trim() === '') return [];
+
+  const entries = value
+    .split(',')
+    .map((entry) => entry.trim().toLowerCase())
+    .filter((entry) => entry.length > 0);
+
+  const invalid = entries.filter(
+    (entry) => entry.length > 320 || !/^[^\s@]+@[^\s@]+$/.test(entry),
+  );
+
+  if (invalid.length > 0) {
+    errors.push(
+      `ADMIN_EMAILS contains invalid email addresses: ${invalid.join(', ')}.`,
+    );
+  }
+
+  return [...new Set(entries.filter((entry) => !invalid.includes(entry)))];
+}
+
+/**
+ * True when the address is a configured platform administrator. Configuration
+ * is the authority: changing ADMIN_EMAILS changes access on the next request
+ * without touching stored rows.
+ */
+export function isAdminEmail(
+  config: Pick<AppConfig, 'adminEmails'>,
+  email: string,
+): boolean {
+  const normalized = email.trim().toLowerCase();
+  return normalized.length > 0 && config.adminEmails.includes(normalized);
 }
 
 function parseOrigins(value: string | undefined, isProduction: boolean, errors: string[]): string[] {
@@ -177,6 +224,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     errors,
   );
 
+  const adminEmails = parseAdminEmails(env.ADMIN_EMAILS, errors);
+
   const taskLeaseTtlSeconds = parsePositiveInt(
     env.TASK_LEASE_TTL_SECONDS,
     300,
@@ -207,6 +256,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     heartbeatTimeoutMs,
     allowRegistration,
     registrationLimitPerHour,
+    adminEmails: Object.freeze(adminEmails),
     taskLeaseTtlSeconds,
     stream,
     isProduction,

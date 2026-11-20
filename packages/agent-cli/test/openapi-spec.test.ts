@@ -84,6 +84,35 @@ describe('isExportableApiTransaction', () => {
     assert.equal(isExportableApiTransaction(USER), true);
   });
 
+  it('keeps a JSON document navigation, which is how an API-first host answers', () => {
+    const jsonDocument = transaction({
+      id: 'tx-json-document',
+      url: 'https://api.site.invalid/',
+      status: 200,
+      resourceType: 'document',
+      mimeType: 'application/json; charset=utf-8',
+      body: JSON.stringify({ users_url: 'https://api.site.invalid/v1/users' }),
+    });
+    const htmlDocument = transaction({
+      id: 'tx-html-document',
+      url: 'https://api.site.invalid/',
+      status: 200,
+      resourceType: 'document',
+      mimeType: 'text/html; charset=utf-8',
+    });
+    const jsonScript = transaction({
+      id: 'tx-json-script',
+      url: 'https://api.site.invalid/config.json',
+      status: 200,
+      resourceType: 'script',
+      mimeType: 'application/json',
+    });
+
+    assert.equal(isExportableApiTransaction(jsonDocument), true);
+    assert.equal(isExportableApiTransaction(htmlDocument), false);
+    assert.equal(isExportableApiTransaction(jsonScript), false);
+  });
+
   it('drops assets, preflight, redirects and incomplete requests', () => {
     const cases = [
       transaction({
@@ -150,6 +179,47 @@ describe('generateOpenApiSpec', () => {
     });
 
     assert.equal(spec, null);
+  });
+
+  it('documents an API reached only by direct navigation', () => {
+    const spec = generateOpenApiSpec({
+      taskId: 'task_api',
+      attempt: 1,
+      startUrl: 'https://api.site.invalid/',
+      title: 'Explore api.site.invalid',
+      transactions: [
+        transaction({
+          id: 'tx-api-root',
+          url: 'https://api.site.invalid/',
+          status: 200,
+          resourceType: 'document',
+          mimeType: 'application/json',
+          body: JSON.stringify({ users_url: 'https://api.site.invalid/v1/users' }),
+        }),
+        transaction({
+          id: 'tx-api-users',
+          url: 'https://api.site.invalid/v1/users',
+          status: 401,
+          resourceType: 'document',
+          mimeType: 'application/json',
+          body: JSON.stringify({ message: 'Requires authentication', status: '401' }),
+          startTime: NOW + 1,
+        }),
+      ],
+      now: () => NOW,
+    });
+
+    assert.ok(spec);
+    assert.equal(spec.summary.sourceTransactions, 2);
+    assert.ok(spec.json);
+
+    const document = JSON.parse(spec.json.content) as {
+      paths: Record<string, Record<string, { responses?: Record<string, unknown> }>>;
+    };
+    assert.ok(document.paths['/'], 'the index is documented');
+    const users = document.paths['/v1/users']?.get;
+    assert.ok(users, 'a 401 endpoint is still an operation');
+    assert.ok(users.responses?.['401'], 'the observed 401 is recorded rather than dropped');
   });
 
   it('serializes both formats from the captured requests', () => {

@@ -26,6 +26,8 @@ export interface UserRecord {
   readonly email: string;
   readonly passwordHash: string;
   readonly createdAt: number;
+  /** Epoch milliseconds when an operator disabled the account, or null. */
+  readonly disabledAt: number | null;
 }
 
 export interface WorkspaceRecord {

@@ -7,13 +7,15 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import type {
+  AuthMeResponse,
+  AuthUser,
   AuthWorkspaceSummary,
   LoginRequest,
   LoginResponse,
   RegisterRequest,
   RegisterResponse,
 } from '@luxray/shared';
-import { CONFIG, type AppConfig } from '../../config/app-config';
+import { CONFIG, isAdminEmail, type AppConfig } from '../../config/app-config';
 import { EmailAlreadyRegisteredError, type UserRecord } from './domain';
 import { IDENTITY_REPOSITORY, type IdentityRepository } from './identity.repository';
 import { JwtService } from './jwt.service';
@@ -47,6 +49,12 @@ export class AuthService {
     const valid = await this.passwords.verify(request.password, user.passwordHash);
     if (!valid) {
       throw new UnauthorizedException('Invalid email or password.');
+    }
+
+    if (user.disabledAt !== null) {
+      throw new ForbiddenException(
+        'This account has been disabled. Contact a platform administrator.',
+      );
     }
 
     const memberships = await this.identity.listMembershipsForUser(user.id);
@@ -96,6 +104,7 @@ export class AuthService {
       email,
       passwordHash: await this.passwords.hash(request.password),
       createdAt,
+      disabledAt: null,
     };
     const workspace = { id: workspaceId, name: workspaceName, createdAt };
     const membership = { workspaceId, userId, role: 'owner' as const, createdAt };
@@ -116,6 +125,27 @@ export class AuthService {
     ]);
   }
 
+  /** True when the address is a configured platform administrator. */
+  public isAdmin(email: string): boolean {
+    return isAdminEmail(this.config, email);
+  }
+
+  /**
+   * Identity-only read for a token holder. Lets a dashboard refresh the
+   * `isAdmin` flag after `ADMIN_EMAILS` changes, without a new password login.
+   */
+  public currentUser(user: Pick<UserRecord, 'id' | 'email'>): AuthMeResponse {
+    return { user: this.toAuthUser(user) };
+  }
+
+  private toAuthUser(user: Pick<UserRecord, 'id' | 'email'>): AuthUser {
+    return {
+      id: user.id,
+      email: user.email,
+      isAdmin: isAdminEmail(this.config, user.email),
+    };
+  }
+
   private issueSession(
     user: Pick<UserRecord, 'id' | 'email'>,
     workspaces: readonly AuthWorkspaceSummary[],
@@ -123,7 +153,7 @@ export class AuthService {
     return {
       accessToken: this.jwt.sign({ id: user.id, email: user.email }),
       expiresAt: Date.now() + this.config.jwt.ttlSeconds * 1000,
-      user: { id: user.id, email: user.email },
+      user: this.toAuthUser(user),
       workspaces,
     };
   }

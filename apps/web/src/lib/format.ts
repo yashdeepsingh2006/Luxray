@@ -10,6 +10,29 @@ export function formatDateTime(timestamp: number | null | undefined): string {
   return new Date(timestamp).toLocaleString();
 }
 
+const UTC_DATE_TIME = new Intl.DateTimeFormat(undefined, {
+  timeZone: "UTC",
+  year: "numeric",
+  month: "short",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false,
+  timeZoneName: "short",
+});
+
+/**
+ * Absolute timestamp in UTC.
+ *
+ * Used wherever the surrounding label says UTC (report ranges, day buckets):
+ * the reader compares this against `YYYY-MM-DD` inputs, so rendering it in the
+ * browser's timezone would shift the date by a day for most of the world.
+ */
+export function formatUtcDateTime(timestamp: number | null | undefined): string {
+  if (timestamp === null || timestamp === undefined) return "—";
+  return UTC_DATE_TIME.format(timestamp);
+}
+
 /** Short relative age, falling back to an absolute date after a week. */
 export function formatRelativeTime(
   timestamp: number | null | undefined,

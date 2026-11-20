@@ -7,6 +7,7 @@ import { PostgresAgentRepository } from '../../modules/agents/storage/postgres-a
 import { AgentEntity } from '../../modules/agents/domain/agent.entity';
 import { PostgresTaskRepository } from '../../modules/tasks/storage/postgres-task.repository';
 import { ExplorationTaskEntity } from '../../modules/tasks/domain/exploration-task.entity';
+import { PostgresAdminRepository } from '../../modules/admin/postgres-admin.repository';
 import { testConfig } from '../../test-support/test-config';
 
 /**
@@ -36,6 +37,7 @@ describeWithDatabase('PostgreSQL adapters (integration)', () => {
   let identity: PostgresIdentityRepository;
   let agents: PostgresAgentRepository;
   let tasks: PostgresTaskRepository;
+  let admin: PostgresAdminRepository;
 
   beforeAll(async () => {
     db = new DatabaseService(testConfig({ databaseUrl }));
@@ -50,9 +52,10 @@ describeWithDatabase('PostgreSQL adapters (integration)', () => {
     identity = new PostgresIdentityRepository(db);
     agents = new PostgresAgentRepository(db);
     tasks = new PostgresTaskRepository(db);
+    admin = new PostgresAdminRepository(db);
 
     await db.query(
-      'TRUNCATE exploration_task_events, exploration_task_checkpoints, exploration_tasks, agents, workspace_members, workspaces, users CASCADE',
+      'TRUNCATE platform_notifications, exploration_task_events, exploration_task_checkpoints, exploration_tasks, agents, workspace_members, workspaces, users CASCADE',
     );
   });
 
@@ -62,6 +65,7 @@ describeWithDatabase('PostgreSQL adapters (integration)', () => {
       email: `${id}@example.com`,
       passwordHash: 'scrypt$placeholder',
       createdAt: Date.now(),
+      disabledAt: null,
     });
   }
 
@@ -120,6 +124,7 @@ describeWithDatabase('PostgreSQL adapters (integration)', () => {
           email: 'USR_1@example.com',
           passwordHash: 'x',
           createdAt: Date.now(),
+          disabledAt: null,
         }),
       ).rejects.toThrow();
     });
@@ -141,7 +146,7 @@ describeWithDatabase('PostgreSQL adapters (integration)', () => {
 
       await expect(
         identity.createAccount({
-          user: { id: 'usr_2', email: 'USR_1@example.com', passwordHash: 'h', createdAt: 1 },
+          user: { id: 'usr_2', email: 'USR_1@example.com', passwordHash: 'h', createdAt: 1, disabledAt: null },
           workspace: { id: 'ws_2', name: 'Orphan Check', createdAt: 1 },
           membership: { workspaceId: 'ws_2', userId: 'usr_2', role: 'owner', createdAt: 1 },
         }),
@@ -154,7 +159,7 @@ describeWithDatabase('PostgreSQL adapters (integration)', () => {
 
     it('creates the owner membership for a new account', async () => {
       await identity.createAccount({
-        user: { id: 'usr_3', email: 'new@example.com', passwordHash: 'h', createdAt: 1 },
+        user: { id: 'usr_3', email: 'new@example.com', passwordHash: 'h', createdAt: 1, disabledAt: null },
         workspace: { id: 'ws_3', name: 'New Workspace', createdAt: 1 },
         membership: { workspaceId: 'ws_3', userId: 'usr_3', role: 'owner', createdAt: 1 },
       });
@@ -169,6 +174,115 @@ describeWithDatabase('PostgreSQL adapters (integration)', () => {
       await seedGraph();
       await seedUser('usr_2');
       expect(await identity.getMembership('ws_1', 'usr_2')).toBeNull();
+    });
+  });
+
+  describe('PostgresAdminRepository', () => {
+    beforeEach(async () => {
+      await seedGraph();
+    });
+
+    it('lists accounts with their workspace count and filters by email', async () => {
+      await seedUser('usr_2');
+      await seedWorkspace('ws_2');
+      await identity.addMembership({
+        workspaceId: 'ws_2',
+        userId: 'usr_2',
+        role: 'member',
+        createdAt: Date.now(),
+      });
+
+      const all = await admin.listUsers({ search: null, limit: 25, offset: 0 });
+      expect(all.total).toBe(2);
+      expect(all.users.map((user) => user.id).sort()).toEqual(['usr_1', 'usr_2']);
+
+      const filtered = await admin.listUsers({ search: 'USR_1@', limit: 25, offset: 0 });
+      expect(filtered.total).toBe(1);
+      expect(filtered.users[0]).toMatchObject({
+        id: 'usr_1',
+        workspaceCount: 1,
+        disabledAt: null,
+      });
+    });
+
+    it('persists a disabled account so every replica sees it', async () => {
+      const disabledAt = Date.now();
+      const updated = await admin.setUserDisabled('usr_1', disabledAt);
+
+      expect(updated).toMatchObject({ id: 'usr_1', disabledAt, workspaceCount: 1 });
+      expect((await identity.findUserById('usr_1'))?.disabledAt).toBe(disabledAt);
+
+      const enabled = await admin.setUserDisabled('usr_1', null);
+      expect(enabled?.disabledAt).toBeNull();
+      expect(await admin.setUserDisabled('usr_missing', disabledAt)).toBeNull();
+    });
+
+    it('round-trips a notification and applies its visibility window', async () => {
+      const now = Date.now();
+      const created = await admin.createNotification(
+        {
+          id: 'ntf_1',
+          title: 'Scheduled maintenance',
+          body: 'The API restarts at 22:00 UTC.',
+          tone: 'warning',
+          isActive: true,
+          startsAt: now - 1_000,
+          endsAt: now + 60_000,
+          createdAt: now,
+          updatedAt: now,
+        },
+        'usr_1',
+      );
+
+      expect(created).toMatchObject({ id: 'ntf_1', tone: 'warning' });
+      expect((await admin.listNotifications()).map((item) => item.id)).toEqual(['ntf_1']);
+      expect((await admin.listActiveNotifications(now)).map((item) => item.id)).toEqual(['ntf_1']);
+      expect(await admin.listActiveNotifications(now + 120_000)).toEqual([]);
+
+      const updated = await admin.updateNotification('ntf_1', { isActive: false });
+      expect(updated?.isActive).toBe(false);
+
+      expect(await admin.deleteNotification('ntf_1')).toBe(true);
+      expect(await admin.findNotificationById('ntf_1')).toBeNull();
+    });
+
+    it('enforces the notification window CHECK constraint', async () => {
+      const now = Date.now();
+      await expect(
+        admin.createNotification(
+          {
+            id: 'ntf_bad',
+            title: 'Bad window',
+            body: 'Never valid.',
+            tone: 'info',
+            isActive: true,
+            startsAt: now,
+            endsAt: now,
+            createdAt: now,
+            updatedAt: now,
+          },
+          'usr_1',
+        ),
+      ).rejects.toThrow();
+    });
+
+    it('aggregates an empty report without inventing rows', async () => {
+      const from = Date.UTC(2026, 0, 1);
+      const to = Date.UTC(2026, 0, 31, 23, 59, 59);
+
+      const report = await admin.getBusinessReport(from, to);
+
+      expect(report.totals).toMatchObject({
+        users: 1,
+        workspaces: 1,
+        tasks: 0,
+        pagesObserved: 0,
+        transactions: 0,
+        openApiSpecs: 0,
+      });
+      expect(report.taskStatusBreakdown).toEqual([]);
+      expect(report.dailyTasks).toEqual([]);
+      expect(report.topWorkspaces).toEqual([]);
     });
   });
 
@@ -676,6 +790,122 @@ describeWithDatabase('PostgreSQL adapters (integration)', () => {
 
       // The workspace predicate is part of the read, not a caller convention.
       expect(await tasks.findOpenApi('ws_2', task.id)).toBeNull();
+    });
+
+    it('stores an oversized specification as metadata when it was omitted', async () => {
+      const agent = makeAgent();
+      await agents.create(agent);
+      const { task } = await createTask();
+      const now = Date.now();
+
+      await tasks.transition('ws_1', task.id, {
+        from: ['QUEUED'],
+        to: 'INITIALIZING',
+        at: now,
+        patch: {
+          assignedAgentId: agent.id,
+          leaseId: 'lease_omitted_spec',
+          leaseExpiresAt: now + 60_000,
+          incrementAttempts: true,
+        },
+        event: event('ASSIGNED', 'QUEUED', 'INITIALIZING', now),
+      });
+
+      const digest = `sha256:${crypto.createHash('sha256').update('1:https://example.com/a\n').digest('hex')}`;
+      const report: ExplorationReport = {
+        version: 1,
+        taskId: task.id,
+        attempt: 1,
+        outcome: 'completed',
+        startUrl: task.startUrl,
+        startedAt: now,
+        finishedAt: now + 10,
+        durationMs: 10,
+        truncatedByLimit: false,
+        limits: {
+          maxPages: 25,
+          maxDepth: 2,
+          pageTimeoutMs: 20_000,
+          settleTimeoutMs: 3_000,
+          maxDurationMs: 480_000,
+          checkpointEveryPages: 5,
+        },
+        totals: {
+          pagesVisited: 1,
+          pagesFailed: 0,
+          duplicatePages: 0,
+          authRequiredPages: 0,
+          transactionsCaptured: 1,
+          linksDiscovered: 0,
+          frontierRemaining: 0,
+        },
+        authentication: null,
+        pageCount: 1,
+        pageDigest: digest,
+        artifactDir: '/var/lib/luxray/artifacts/task',
+      };
+
+      // A real crawl of an API host: 633 KiB of JSON plus 506 KiB of YAML
+      // exceeds the agent's 768 KiB transport budget, so neither document was
+      // sent. The counts are still metadata the dashboard reports, and the
+      // CHECK constraint requires the total to sit above the limit.
+      const jsonBytes = 633_136;
+      const yamlBytes = 506_323;
+      const omissionBytes = jsonBytes + yamlBytes;
+      const limitBytes = 768 * 1024;
+
+      const completed = await tasks.transition('ws_1', task.id, {
+        from: ['INITIALIZING'],
+        to: 'COMPLETED',
+        at: now + 10,
+        expectAttempt: 1,
+        patch: { completedAt: now + 10, leaseId: null, leaseExpiresAt: null },
+        report: {
+          attempt: 1,
+          agentId: agent.id,
+          pageCount: 1,
+          pageDigest: digest,
+          report,
+          receivedAt: now + 10,
+        },
+        openApi: {
+          attempt: 1,
+          agentId: agent.id,
+          summary: {
+            version: '3.1.0',
+            endpointCount: 25,
+            schemaCount: 25,
+            relationshipCount: 8,
+            sourceTransactions: 25,
+            generatedAt: now,
+            jsonBytes,
+            yamlBytes,
+            omission: {
+              reason: 'too-large',
+              limitBytes,
+              byteLength: omissionBytes,
+            },
+          },
+          json: null,
+          yaml: null,
+          receivedAt: now + 10,
+        },
+        event: event('STATUS_CHANGED', 'INITIALIZING', 'COMPLETED', now + 10),
+      });
+
+      expect(completed?.explorationStatus).toBe('COMPLETED');
+
+      const stored = await tasks.findOpenApi('ws_1', task.id);
+      expect(stored?.summary.jsonBytes).toBe(jsonBytes);
+      expect(stored?.summary.yamlBytes).toBe(yamlBytes);
+      expect(stored?.summary.omission).toEqual({
+        reason: 'too-large',
+        limitBytes,
+        byteLength: omissionBytes,
+      });
+      // Absent by design, not an empty document: there is nothing to download.
+      expect(stored?.json).toBeNull();
+      expect(stored?.yaml).toBeNull();
     });
 
     it('rolls the completion back when the specification row is invalid', async () => {

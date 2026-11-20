@@ -26,6 +26,15 @@ export const OPENAPI_TRANSPORT_BUDGET_BYTES = 768 * 1024;
 /** Capture resource types that represent programmatic API traffic. */
 const API_RESOURCE_TYPES = new Set(['xhr', 'fetch']);
 
+/**
+ * Resource types that are the operation itself rather than a page load.
+ *
+ * On an API-first host the address bar is the only client, so every endpoint a
+ * crawl visits arrives as a `document` navigation. A JSON payload proves the
+ * response is data, not markup, which is enough to document it.
+ */
+const DATA_DOCUMENT_RESOURCE_TYPES = new Set(['document']);
+
 /** Response media types that are never API payloads worth documenting. */
 const NON_API_MIME_PREFIXES = ['image/', 'audio/', 'video/', 'font/'];
 
@@ -69,7 +78,12 @@ export function isExportableApiTransaction(transaction: CapturedTransaction): bo
   if (NON_API_MIME_PREFIXES.some((prefix) => mime.startsWith(prefix))) return false;
 
   const resourceType = (transaction.resourceType ?? '').trim().toLowerCase();
-  if (resourceType.length > 0) return API_RESOURCE_TYPES.has(resourceType);
+  if (resourceType.length > 0) {
+    if (API_RESOURCE_TYPES.has(resourceType)) return true;
+    // A direct navigation to a JSON response is still an operation: API-first
+    // hosts have no HTML shell to issue an XHR. HTML documents stay excluded.
+    return DATA_DOCUMENT_RESOURCE_TYPES.has(resourceType) && mime.includes('json');
+  }
 
   // Older capture records may omit the CDP resource type. Fall back to the
   // payload itself rather than silently dropping genuine API traffic.

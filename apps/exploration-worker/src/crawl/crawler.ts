@@ -2,7 +2,12 @@ import type { Page } from 'playwright';
 import type { CapturedTransaction } from '@luxray/shared';
 import { signIn, type LoginResult, type SiteCredentials } from '../auth/login.js';
 import type { AuthCookie, TaskBrowser } from '../browser/task-browser.js';
-import { readPageSnapshot, structuralFingerprint } from '../browser/page-snapshot.js';
+import {
+  extractJsonLinks,
+  jsonDocumentFingerprint,
+  readPageSnapshot,
+  structuralFingerprint,
+} from '../browser/page-snapshot.js';
 import { TaskCapture } from '../browser/task-capture.js';
 import { ExplorationAbortedError } from '../errors.js';
 import { Frontier } from './frontier.js';
@@ -356,8 +361,26 @@ export class DeterministicCrawler {
 
       const snapshot = await readPageSnapshot(page);
       title = snapshot.title;
-      hrefs = snapshot.links;
-      fingerprint = structuralFingerprint(snapshot.structure);
+
+      // JSON documents have no anchors; the payload itself is the link index.
+      // Candidates go through the same canonicalization and scope filter below,
+      // and `linksFound` counts both sources because both were discovered.
+      const jsonLinks =
+        snapshot.jsonBody === null ? [] : extractJsonLinks(snapshot.jsonBody);
+      hrefs = [...snapshot.links, ...jsonLinks];
+
+      // The JSON viewer's markup is identical for every response, so the
+      // structure hash would collapse unrelated endpoints into one duplicate.
+      fingerprint =
+        snapshot.jsonBody === null
+          ? structuralFingerprint(snapshot.structure)
+          : jsonDocumentFingerprint(snapshot.jsonBody);
+
+      if (snapshot.jsonBodyTruncated) {
+        this.options.logger?.debug(
+          `JSON body at ${url} exceeded the snapshot limit; fingerprint truncated, links not mined.`,
+        );
+      }
 
       // Only an unauthenticated crawl can be "walled": with a session or keys,
       // a password field is ordinary page content (change password, admin).

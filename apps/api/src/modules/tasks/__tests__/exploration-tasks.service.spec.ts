@@ -1450,6 +1450,8 @@ describe('ExplorationTasksService agent execution channel', () => {
       options: {
         readonly jsonContent?: string;
         readonly yamlContent?: string;
+        /** Reported counts, for a spec whose content was omitted. */
+        readonly sizes?: { readonly jsonBytes: number; readonly yamlBytes: number };
         readonly omission?: {
           readonly reason: 'too-large';
           readonly limitBytes: number;
@@ -1473,8 +1475,8 @@ describe('ExplorationTasksService agent execution channel', () => {
           relationshipCount: 0,
           sourceTransactions: 1,
           generatedAt: 1_700_000_000_000,
-          jsonBytes: json.byteLength,
-          yamlBytes: yaml.byteLength,
+          jsonBytes: options.sizes?.jsonBytes ?? json.byteLength,
+          yamlBytes: options.sizes?.yamlBytes ?? yaml.byteLength,
           omission: options.omission ?? null,
         },
         json: options.omission ? null : json,
@@ -1710,6 +1712,78 @@ describe('ExplorationTasksService agent execution channel', () => {
       const failure = service.getTaskOpenApiDocument(WS, assigned.id, 'json');
       await expect(failure).rejects.toBeInstanceOf(ConflictException);
       await expect(failure).rejects.toThrow(/transport budget/);
+    });
+
+    it('accepts a genuinely oversized omitted spec instead of rejecting the completion', async () => {
+      const { service, agent, assigned } = await running();
+
+      // 680 KiB of JSON and 531 KiB of YAML: over the agent's 768 KiB transport
+      // budget (so the documents are omitted) and over the 1 MiB in-frame total,
+      // which must not apply to metadata that never travelled.
+      const jsonBytes = 680_279;
+      const yamlBytes = 543_527;
+      const byteLength = jsonBytes + yamlBytes;
+
+      const completed = await service.reportAgentStatus(
+        WS,
+        agent.id,
+        assigned.id,
+        assigned.leaseId!,
+        'COMPLETED',
+        undefined,
+        undefined,
+        crawlReport(assigned),
+        openApiSpec(assigned, {
+          sizes: { jsonBytes, yamlBytes },
+          omission: { reason: 'too-large', limitBytes: 768 * 1024, byteLength },
+        }),
+      );
+
+      expect(completed.explorationStatus).toBe('COMPLETED');
+
+      const metadata = await service.getTaskOpenApi(WS, assigned.id);
+      expect(metadata?.summary.jsonBytes).toBe(jsonBytes);
+      expect(metadata?.summary.yamlBytes).toBe(yamlBytes);
+      expect(metadata?.summary.omission).toEqual({
+        reason: 'too-large',
+        limitBytes: 768 * 1024,
+        byteLength,
+      });
+    });
+
+    it('accepts a multi-megabyte omitted spec, which is still only metadata', async () => {
+      const { service, agent, assigned } = await running();
+
+      // A crawl of a large API can produce a spec far beyond any in-frame
+      // budget. Omission exists for exactly that case, so the counts must be
+      // accepted up to what the storage columns can represent; capping them at
+      // a multiple of the transport budget would reject the completion and
+      // leave the task RUNNING until its lease expired.
+      const jsonBytes = 12_000_000;
+      const yamlBytes = 9_500_000;
+      const byteLength = jsonBytes + yamlBytes;
+
+      const completed = await service.reportAgentStatus(
+        WS,
+        agent.id,
+        assigned.id,
+        assigned.leaseId!,
+        'COMPLETED',
+        undefined,
+        undefined,
+        crawlReport(assigned),
+        openApiSpec(assigned, {
+          sizes: { jsonBytes, yamlBytes },
+          omission: { reason: 'too-large', limitBytes: 768 * 1024, byteLength },
+        }),
+      );
+
+      expect(completed.explorationStatus).toBe('COMPLETED');
+
+      const metadata = await service.getTaskOpenApi(WS, assigned.id);
+      expect(metadata?.summary.jsonBytes).toBe(jsonBytes);
+      expect(metadata?.summary.yamlBytes).toBe(yamlBytes);
+      expect(metadata?.summary.omission?.byteLength).toBe(byteLength);
     });
 
     it('is not readable from another workspace', async () => {
