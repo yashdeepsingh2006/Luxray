@@ -76,7 +76,9 @@ describe('kafka round trip', { skip: !enabled }, () => {
     const topic = `luxray.test.ensure.${randomUUID()}`;
     const lines: string[] = [];
     const logger = {
-      info: (message: string) => lines.push(message),
+      info: (...args: unknown[]) => {
+        lines.push(args.map(String).join(' '));
+      },
       warn: () => {},
       error: () => {},
       debug: () => {},

@@ -1,20 +1,42 @@
-﻿{
-  "name": "@luxray/agent-cli",
+{
+  "name": "luxray-agent",
   "version": "0.1.0",
-  "private": true,
-  "description": "Local execution agent CLI for Luxray autonomous exploration",
+  "description": "Official local execution agent CLI for Luxray autonomous API intelligence & exploration",
   "type": "module",
   "bin": {
     "luxray-agent": "./dist/bin/luxray-agent.js"
   },
   "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "README.md"
+  ],
   "scripts": {
-    "build": "tsc -b tsconfig.build.json",
+    "build": "tsup",
     "clean": "tsc -b tsconfig.build.json --clean",
+    "prepublishOnly": "tsup",
     "test": "node --experimental-strip-types --test test/**/*.test.ts",
     "typecheck": "tsc --noEmit"
   },
+  "keywords": [
+    "luxray",
+    "api",
+    "openapi",
+    "reverse-engineering",
+    "crawler",
+    "agent",
+    "playwright",
+    "traffic-analysis"
+  ],
+  "license": "MIT",
   "dependencies": {
+    "kafkajs": "^2.2.4",
+    "playwright": "^1.65.0",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@luxray/capture-worker": "workspace:*",
     "@luxray/exploration-worker": "workspace:*",
     "@luxray/normalization": "workspace:*",
     "@luxray/openapi-generator": "workspace:*",
@@ -22,11 +44,9 @@
     "@luxray/schema-inference": "workspace:*",
     "@luxray/shared": "workspace:*",
     "@luxray/streaming": "workspace:*",
-    "ws": "^8.18.0"
-  },
-  "devDependencies": {
     "@types/node": "^22.13.0",
     "@types/ws": "^8.5.14",
+    "tsup": "^9.0.0",
     "typescript": "^5.7.3"
   }
 }

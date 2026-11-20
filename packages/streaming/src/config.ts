@@ -1,3 +1,6 @@
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import type { ConnectionOptions } from 'node:tls';
 import { StreamUnavailableError } from './errors.js';
 
 export interface StreamSaslConfig {
@@ -9,7 +12,7 @@ export interface StreamSaslConfig {
 export interface StreamConfig {
   readonly brokers: readonly string[];
   readonly clientId: string;
-  readonly ssl: boolean;
+  readonly ssl: boolean | ConnectionOptions;
   readonly sasl: StreamSaslConfig | null;
   /** How long a broker connection may take before it counts as unavailable. */
   readonly connectionTimeoutMs: number;
@@ -23,11 +26,77 @@ export interface StreamConfig {
 
 const DEFAULT_BROKERS = '127.0.0.1:9092';
 
+function findRootCert(): string | undefined {
+  try {
+    const cwd = process.cwd();
+    const commonNames = [
+      'cl.pem',
+      'cl.cert',
+      'cl.crt',
+      'ca.pem',
+      'ca.cert',
+      'ca.crt',
+      'certificate.pem',
+      'certificate.crt',
+    ];
+    for (const name of commonNames) {
+      const fullPath = join(cwd, name);
+      if (existsSync(fullPath)) {
+        return readFileSync(fullPath, 'utf-8');
+      }
+    }
+    const files = readdirSync(cwd);
+    for (const file of files) {
+      const lower = file.toLowerCase();
+      if (
+        (lower.includes('cl') || lower.includes('ca') || lower.includes('cert')) &&
+        (lower.endsWith('.pem') || lower.endsWith('.crt') || lower.endsWith('.cert'))
+      ) {
+        return readFileSync(join(cwd, file), 'utf-8');
+      }
+    }
+  } catch {
+    // Ignore filesystem read errors
+  }
+  return undefined;
+}
+
+function resolveSsl(
+  env: NodeJS.ProcessEnv,
+  brokers: readonly string[],
+  hasSasl: boolean,
+): boolean | ConnectionOptions {
+  if (env['KAFKA_SSL']?.toLowerCase() === 'false') {
+    return false;
+  }
+
+  const cert = findRootCert();
+  const explicitSsl = env['KAFKA_SSL']?.toLowerCase() === 'true';
+  const isRemote = brokers.some(
+    (b) => !b.startsWith('127.0.0.1') && !b.startsWith('localhost'),
+  );
+
+  const shouldEnable = explicitSsl || hasSasl || !!cert || isRemote;
+  if (!shouldEnable) {
+    return false;
+  }
+
+  if (cert) {
+    return {
+      ca: [cert],
+      rejectUnauthorized: true,
+    };
+  }
+
+  return true;
+}
+
 export function streamConfigFromEnv(
   env: NodeJS.ProcessEnv = process.env,
   overrides: Partial<StreamConfig> = {},
 ): StreamConfig {
-  const brokers = (env['KAFKA_BROKERS'] ?? DEFAULT_BROKERS)
+  const rawBrokers = env['KAFKA_BROKERS'] ?? env['KAFKA_HOST'] ?? DEFAULT_BROKERS;
+  const brokers = rawBrokers
     .split(',')
     .map((broker) => broker.trim())
     .filter((broker) => broker.length > 0);
@@ -36,11 +105,14 @@ export function streamConfigFromEnv(
     throw new Error('KAFKA_BROKERS is set but lists no broker address.');
   }
 
+  const sasl = saslFromEnv(env);
+  const ssl = overrides.ssl !== undefined ? overrides.ssl : resolveSsl(env, brokers, sasl !== null);
+
   const merged: StreamConfig = {
     brokers,
     clientId: env['KAFKA_CLIENT_ID'] ?? 'luxray',
-    ssl: (env['KAFKA_SSL'] ?? '').toLowerCase() === 'true',
-    sasl: saslFromEnv(env),
+    ssl,
+    sasl,
     connectionTimeoutMs: 5_000,
     retryCount: 2,
     topicPartitions: positiveInt(env['KAFKA_TOPIC_PARTITIONS'], 3, 'KAFKA_TOPIC_PARTITIONS'),
@@ -58,11 +130,11 @@ export function streamConfigFromEnv(
 }
 
 function saslFromEnv(env: NodeJS.ProcessEnv): StreamSaslConfig | null {
-  const username = env['KAFKA_SASL_USERNAME'];
-  const password = env['KAFKA_SASL_PASSWORD'];
+  const username = env['KAFKA_SASL_USERNAME'] ?? env['KAFKA_USER'] ?? env['KAFKA_USERNAME'];
+  const password = env['KAFKA_SASL_PASSWORD'] ?? env['KAFKA_PASS'] ?? env['KAFKA_PASSWORD'];
   if (!username || !password) return null;
 
-  const raw = (env['KAFKA_SASL_MECHANISM'] ?? 'plain').toLowerCase();
+  const raw = (env['KAFKA_SASL_MECHANISM'] ?? 'scram-sha-512').toLowerCase();
   if (raw !== 'plain' && raw !== 'scram-sha-256' && raw !== 'scram-sha-512') {
     throw new Error(
       `KAFKA_SASL_MECHANISM must be plain, scram-sha-256 or scram-sha-512 (got ${raw}).`,

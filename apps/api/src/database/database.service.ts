@@ -16,7 +16,7 @@ export class DatabaseService implements OnModuleDestroy {
       connectionString: config.databaseUrl,
       max: 10,
       idleTimeoutMillis: 30_000,
-      connectionTimeoutMillis: 10_000,
+      connectionTimeoutMillis: 30_000,
     });
 
     // An idle client error must never crash the process silently.

@@ -123,7 +123,7 @@ export function PlatformBanner() {
               <p className={`text-[11px] font-medium leading-snug ${tone.accent}`}>
                 {notification.title}
               </p>
-              <p className="mt-0.5 whitespace-pre-wrap break-words text-[11px] leading-relaxed text-zinc-300/90">
+              <p className="mt-0.5 whitespace-pre-wrap wrap-break-word text-[11px] leading-relaxed text-zinc-300/90">
                 {notification.body}
               </p>
             </div>

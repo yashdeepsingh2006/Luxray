@@ -272,7 +272,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
  * have tests for the same table of cases.
  */
 function loadStreamConfig(env: NodeJS.ProcessEnv, errors: string[]): StreamConfig {
-  const brokers = (env.KAFKA_BROKERS ?? '127.0.0.1:9092')
+  const rawBrokers = env.KAFKA_BROKERS ?? env.KAFKA_HOST ?? '127.0.0.1:9092';
+  const brokers = rawBrokers
     .split(',')
     .map((broker) => broker.trim())
     .filter((broker) => broker.length > 0);
@@ -281,20 +282,29 @@ function loadStreamConfig(env: NodeJS.ProcessEnv, errors: string[]): StreamConfi
     errors.push('KAFKA_BROKERS is set but lists no broker address.');
   }
 
-  const ssl = parseBoolean(env.KAFKA_SSL, false, 'KAFKA_SSL', errors);
-
+  const saslUser = env.KAFKA_SASL_USERNAME ?? env.KAFKA_USER ?? env.KAFKA_USERNAME;
+  const saslPassword = env.KAFKA_SASL_PASSWORD ?? env.KAFKA_PASS ?? env.KAFKA_PASSWORD;
   let sasl: StreamConfig['sasl'] = null;
-  const saslUser = env.KAFKA_SASL_USERNAME;
-  const saslPassword = env.KAFKA_SASL_PASSWORD;
   if (saslUser && saslPassword) {
-    const mechanism = (env.KAFKA_SASL_MECHANISM ?? 'plain').toLowerCase();
+    const mechanism = (env.KAFKA_SASL_MECHANISM ?? 'scram-sha-512').toLowerCase();
     if (mechanism !== 'plain' && mechanism !== 'scram-sha-256' && mechanism !== 'scram-sha-512') {
       errors.push(
         `KAFKA_SASL_MECHANISM must be plain, scram-sha-256 or scram-sha-512 (received "${mechanism}").`,
       );
     } else {
-      sasl = { mechanism, username: saslUser, password: saslPassword };
+      sasl = { mechanism: mechanism as any, username: saslUser, password: saslPassword };
     }
+  }
+
+  // Resolve SSL: explicit setting, or auto-detect based on SASL/remote host/certificate
+  let ssl: StreamConfig['ssl'] = false;
+  if (env.KAFKA_SSL?.toLowerCase() === 'false') {
+    ssl = false;
+  } else if (env.KAFKA_SSL?.toLowerCase() === 'true') {
+    ssl = true;
+  } else {
+    const isRemote = brokers.some((b) => !b.startsWith('127.0.0.1') && !b.startsWith('localhost'));
+    ssl = sasl !== null || isRemote;
   }
 
   return Object.freeze({
