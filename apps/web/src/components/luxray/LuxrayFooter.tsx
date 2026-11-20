@@ -83,8 +83,8 @@ export function LuxrayFooter() {
             <Link href="/" className="hover:text-white transition-colors">
               Terms of Service
             </Link>
-            <Link href="/" className="hover:text-white transition-colors">
-              Architecture Docs
+            <Link href="/docs" className="hover:text-emerald-400 transition-colors">
+              Documentation
             </Link>
           </div>
         </div>
