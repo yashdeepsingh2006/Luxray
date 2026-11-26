@@ -65,7 +65,7 @@ Trigger the first deployment. The build runs:
 
 1. `pnpm --filter "@luxray/web..." run build`
 2. `@luxray/shared` (TypeScript, ESM + CJS)
-3. `@luxray/web` (`next build --webpack`)
+3. `@luxray/web` (`next build`, Turbopack)
 
 A successful build ends with the route table and `Done`. The app is fully
 static except `/agents/[agentId]` and `/tasks/[taskId]`, which render on demand.
@@ -120,6 +120,7 @@ preflight.
 | Symptom | Likely cause |
 | --- | --- |
 | Build fails with `ERR_PNPM_WORKSPACE_PKG_NOT_FOUND` or `Can't resolve '@luxray/shared'` | The build command did not build workspace dependencies; use `pnpm --filter "@luxray/web..." run build`. |
+| Build succeeds but the page renders as plain unstyled text | Tailwind is wired through the Turbopack-only `@tailwindcss/turbopack` loader in `next.config.ts`. Do not build with `next build --webpack`; Webpack passes `@import "tailwindcss"` through without generating utilities. Use `next build` (the default Turbopack pipeline). |
 | Build succeeds but pages call `http://localhost:4000` | `NEXT_PUBLIC_API_URL` was missing at build time, or the project was not redeployed after adding it. |
 | Browser console shows a CORS error | The page origin is not exactly listed in the API's `CORS_ORIGINS`. |
 | CORS works for production but not previews | Preview deployments have unique origins; allow-list the specific preview origin or a stable branch domain. |
