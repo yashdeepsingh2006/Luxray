@@ -1,5 +1,9 @@
 import { ConfigurationError, loadConfig } from '../app-config';
 
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+
 const baseEnv = {
   DATABASE_URL: 'postgres://user:pass@localhost:5433/luxray',
   JWT_SECRET: 'a'.repeat(48),
@@ -109,5 +113,95 @@ describe('loadConfig', () => {
       expect(message).toContain('DATABASE_URL');
       expect(message).toContain('JWT_SECRET');
     }
+  });
+});
+
+describe('Kafka TLS configuration', () => {
+  const pem = '-----BEGIN CERTIFICATE-----\nMIIBfake\n-----END CERTIFICATE-----';
+  let cwd: string;
+
+  beforeEach(() => {
+    cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'luxray-config-'));
+  });
+
+  afterEach(() => {
+    fs.rmSync(cwd, { recursive: true, force: true });
+  });
+
+  const remoteEnv = {
+    ...baseEnv,
+    KAFKA_BROKERS: 'broker.example.com:9092',
+  } as NodeJS.ProcessEnv;
+
+  it('trusts a CA supplied as a PEM string', () => {
+    const config = loadConfig({ ...remoteEnv, KAFKA_SSL_CA: pem }, cwd);
+
+    expect(config.stream.ssl).toMatchObject({ rejectUnauthorized: true });
+    expect((config.stream.ssl as { ca: string[] }).ca).toContain(pem);
+  });
+
+  it('trusts a CA supplied as a file path', () => {
+    const caPath = path.join(cwd, 'aiven-ca.pem');
+    fs.writeFileSync(caPath, pem);
+
+    const config = loadConfig({ ...remoteEnv, KAFKA_SSL_CA: caPath }, cwd);
+
+    expect((config.stream.ssl as { ca: string[] }).ca).toContain(pem);
+  });
+
+  it('auto-detects ca.pem in the working directory', () => {
+    fs.writeFileSync(path.join(cwd, 'ca.pem'), pem);
+
+    const config = loadConfig(remoteEnv, cwd);
+
+    expect((config.stream.ssl as { ca: string[] }).ca).toContain(pem);
+  });
+
+  it('fails when an explicit CA path cannot be read', () => {
+    expect(() =>
+      loadConfig({ ...remoteEnv, KAFKA_SSL_CA: 'missing-ca.pem' }, cwd),
+    ).toThrow(/KAFKA_SSL_CA/);
+  });
+
+  it('keeps TLS off for a local broker even when a CA file exists', () => {
+    fs.writeFileSync(path.join(cwd, 'ca.pem'), pem);
+
+    const config = loadConfig({ ...baseEnv, KAFKA_BROKERS: '127.0.0.1:9092' }, cwd);
+
+    expect(config.stream.ssl).toBe(false);
+  });
+
+  it('reads topic partitions and replication factor', () => {
+    const config = loadConfig(
+      {
+        ...remoteEnv,
+        KAFKA_TOPIC_PARTITIONS: '6',
+        KAFKA_REPLICATION_FACTOR: '3',
+      },
+      cwd,
+    );
+
+    expect(config.stream.topicPartitions).toBe(6);
+    expect(config.stream.replicationFactor).toBe(3);
+  });
+
+  it('binds the gateway to all interfaces by default in production', () => {
+    const config = loadConfig({
+      ...baseEnv,
+      NODE_ENV: 'production',
+      CORS_ORIGINS: 'https://app.luxray.dev',
+    });
+
+    expect(config.wsHost).toBe('0.0.0.0');
+  });
+
+  it('keeps the gateway on loopback by default outside production', () => {
+    expect(loadConfig({ ...baseEnv }).wsHost).toBe('127.0.0.1');
+  });
+
+  it('rejects a non-positive replication factor', () => {
+    expect(() =>
+      loadConfig({ ...remoteEnv, KAFKA_REPLICATION_FACTOR: '0' }, cwd),
+    ).toThrow(/KAFKA_REPLICATION_FACTOR/);
   });
 });

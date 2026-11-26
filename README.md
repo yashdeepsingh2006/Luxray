@@ -470,6 +470,24 @@ Build all packages:
 pnpm run build
 ```
 
+### Deploying the API
+
+The repository root contains a multi-stage `Dockerfile` for the API:
+
+```bash
+docker build -t luxray-api .
+```
+
+It must be built from the repository root because the API depends on the
+`@luxray/shared` and `@luxray/streaming` workspace packages. The container
+listens on `4000` (HTTP) and `4001` (agent WebSocket) and runs as the
+unprivileged `node` user.
+
+Koyeb deployment settings, the two required ports, and every environment
+variable are documented in [docs/deployment-koyeb.md](docs/deployment-koyeb.md).
+PostgreSQL and Kafka are external dependencies; the API refuses to start without
+them.
+
 ### Exploring from the terminal
 
 The shortest path to a real crawl. `explore` creates an `EXPLORATION` task

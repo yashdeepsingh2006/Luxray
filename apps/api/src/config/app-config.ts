@@ -15,6 +15,10 @@
 // covered by their own tests.
 import type { StreamConfig } from '@luxray/streaming';
 
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { rootCertificates } from 'node:tls';
+
 export interface JwtConfig {
   readonly secret: string;
   readonly ttlSeconds: number;
@@ -162,7 +166,7 @@ function parseOrigins(value: string | undefined, isProduction: boolean, errors: 
  * Loads and validates configuration from an environment bag.
  * Throws {@link ConfigurationError} listing every problem found.
  */
-export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
+export function loadConfig(env: NodeJS.ProcessEnv = process.env, cwd: string = process.cwd()): AppConfig {
   const errors: string[] = [];
   const isProduction = env.NODE_ENV === 'production';
 
@@ -233,7 +237,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     errors,
   );
 
-  const stream = loadStreamConfig(env, errors);
+  const stream = loadStreamConfig(env, errors, cwd);
 
   if (errors.length > 0) {
     throw new ConfigurationError(`Invalid configuration:\n  - ${errors.join('\n  - ')}`);
@@ -241,7 +245,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
 
   return Object.freeze({
     httpPort,
-    wsHost: env.WS_HOST?.trim() || '127.0.0.1',
+    wsHost: env.WS_HOST?.trim() || (isProduction ? '0.0.0.0' : '127.0.0.1'),
     wsPort,
     wsPath: env.WS_PATH?.trim() || '/v1/agent/socket',
     corsOrigins: Object.freeze(corsOrigins),
@@ -271,7 +275,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
  * under a CommonJS test runtime that cannot load that ESM package. Both sides
  * have tests for the same table of cases.
  */
-function loadStreamConfig(env: NodeJS.ProcessEnv, errors: string[]): StreamConfig {
+function loadStreamConfig(
+  env: NodeJS.ProcessEnv,
+  errors: string[],
+  cwd: string,
+): StreamConfig {
   const rawBrokers = env.KAFKA_BROKERS ?? env.KAFKA_HOST ?? '127.0.0.1:9092';
   const brokers = rawBrokers
     .split(',')
@@ -296,15 +304,24 @@ function loadStreamConfig(env: NodeJS.ProcessEnv, errors: string[]): StreamConfi
     }
   }
 
-  // Resolve SSL: explicit setting, or auto-detect based on SASL/remote host/certificate
+  // Resolve SSL: explicit setting, or auto-detect based on SASL/remote host.
   let ssl: StreamConfig['ssl'] = false;
+  let sslEnabled = false;
   if (env.KAFKA_SSL?.toLowerCase() === 'false') {
-    ssl = false;
+    sslEnabled = false;
   } else if (env.KAFKA_SSL?.toLowerCase() === 'true') {
-    ssl = true;
+    sslEnabled = true;
   } else {
     const isRemote = brokers.some((b) => !b.startsWith('127.0.0.1') && !b.startsWith('localhost'));
-    ssl = sasl !== null || isRemote;
+    sslEnabled = sasl !== null || isRemote;
+  }
+
+  if (sslEnabled) {
+    const ca = resolveKafkaCa(env, cwd, errors);
+    // Brokers such as Aiven present a certificate signed by their own CA. The
+    // system roots stay in the bundle so switching to a public-CA broker does
+    // not require another change.
+    ssl = ca === null ? true : { ca: [...rootCertificates, ca], rejectUnauthorized: true };
   }
 
   return Object.freeze({
@@ -316,5 +333,73 @@ function loadStreamConfig(env: NodeJS.ProcessEnv, errors: string[]): StreamConfi
     sasl: sasl === null ? null : Object.freeze(sasl),
     connectionTimeoutMs: 5_000,
     retryCount: 2,
+    topicPartitions: parsePositiveInt(
+      env.KAFKA_TOPIC_PARTITIONS,
+      3,
+      'KAFKA_TOPIC_PARTITIONS',
+      errors,
+    ),
+    replicationFactor: parsePositiveInt(
+      env.KAFKA_REPLICATION_FACTOR,
+      1,
+      'KAFKA_REPLICATION_FACTOR',
+      errors,
+    ),
   });
+}
+
+/** CA file names auto-detected next to the process or at the repository root. */
+const KAFKA_CA_FILE_NAMES = [
+  'ca.pem',
+  'ca.crt',
+  'cl.pem',
+  'cl.crt',
+  'certificate.pem',
+  'certificate.crt',
+] as const;
+
+function readCaFile(filePath: string): string | null {
+  try {
+    return fs.readFileSync(filePath, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolves the broker CA bundle.
+ *
+ * `KAFKA_SSL_CA` may contain the PEM itself or point at a file. When it is
+ * unset, common CA file names are picked up from the working directory and the
+ * repository root, matching the agent's behaviour. Returning null means "use
+ * the system roots only", which is correct for public-CA brokers.
+ */
+function resolveKafkaCa(
+  env: NodeJS.ProcessEnv,
+  cwd: string,
+  errors: string[],
+): string | null {
+  const explicit = env.KAFKA_SSL_CA?.trim();
+  if (explicit) {
+    if (explicit.includes('BEGIN CERTIFICATE')) return explicit;
+
+    const filePath = path.resolve(cwd, explicit);
+    const contents = readCaFile(filePath);
+    if (contents === null) {
+      errors.push(
+        `KAFKA_SSL_CA points to "${explicit}", but that file could not be read.`,
+      );
+      return null;
+    }
+    return contents;
+  }
+
+  for (const directory of [cwd, path.resolve(cwd, '..', '..')]) {
+    for (const name of KAFKA_CA_FILE_NAMES) {
+      const contents = readCaFile(path.join(directory, name));
+      if (contents !== null) return contents;
+    }
+  }
+
+  return null;
 }

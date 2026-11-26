@@ -61,8 +61,13 @@ export class DatabaseService implements OnModuleDestroy {
     const client = await this.pool.connect();
 
     try {
-      await client.query('SELECT pg_advisory_lock($1)', [MIGRATION_LOCK_KEY]);
       await client.query('BEGIN');
+      // Transaction-scoped rather than session-scoped: connection poolers
+      // (Neon, PgBouncer in transaction mode) may hand the next statement to a
+      // different backend, so a session lock acquired outside the transaction
+      // cannot be guaranteed to cover it. This lock is released by COMMIT or
+      // ROLLBACK, whichever happens.
+      await client.query('SELECT pg_advisory_xact_lock($1)', [MIGRATION_LOCK_KEY]);
 
       await client.query(`
         CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -98,11 +103,6 @@ export class DatabaseService implements OnModuleDestroy {
       }
       throw new Error(`Database migration failed: ${(err as Error).message}`, { cause: err });
     } finally {
-      try {
-        await client.query('SELECT pg_advisory_unlock($1)', [MIGRATION_LOCK_KEY]);
-      } catch {
-        // Releasing on a dead connection is a no-op.
-      }
       client.release();
     }
   }
