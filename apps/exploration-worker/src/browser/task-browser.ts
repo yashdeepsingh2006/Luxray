@@ -1,4 +1,5 @@
 import { chromium, type Browser, type BrowserContext } from 'playwright';
+import { installChromium, isMissingBrowserError } from './playwright-install.js';
 
 /** Cookies applied to a task context before the first navigation. */
 export interface AuthCookie {
@@ -42,13 +43,30 @@ export class TaskBrowser {
       this.browser = null;
     }
 
-    const browser = await chromium.launch({ headless: this.headless });
+    const browser = await this.launch();
     browser.on('disconnected', () => {
       if (this.browser === browser) this.browser = null;
     });
     this.browser = browser;
     this.launchCount += 1;
     return browser;
+  }
+
+  /**
+   * Launches Chromium, installing the matching browser build on first use.
+   *
+   * The launch is attempted first instead of probing a path: Playwright uses a
+   * separate headless-shell executable, so checking one path can report a
+   * browser as present while the headless build is still missing.
+   */
+  private async launch(): Promise<Browser> {
+    try {
+      return await chromium.launch({ headless: this.headless });
+    } catch (error) {
+      if (!isMissingBrowserError(error)) throw error;
+      await installChromium();
+      return chromium.launch({ headless: this.headless });
+    }
   }
 
   /**

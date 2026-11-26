@@ -607,7 +607,7 @@ async function handleRegister(flags: Record<string, string>): Promise<void> {
   const name = flags.name || process.env.LUXRAY_AGENT_NAME || os.hostname();
   const platform = os.platform() as AgentPlatform;
   const arch = os.arch() as AgentArchitecture;
-  const version = '0.1.0';
+  const version = '0.1.2';
 
   let session: LoginResponse | null = null;
   let accessToken: string;

@@ -29,12 +29,13 @@ Register directly using your Luxray web account credentials:
 ```bash
 luxray-agent register
 ```
-This prompts for your email and password, provisions an Agent API Key, and securely stores it in your machine's local credential vault (`~/.luxray/agent.json`).
+This prompts for your email and password, provisions an Agent API Key, and securely stores it in your machine's local credential vault (`~/.luxray/credentials.json`).
 
-#### Manual Registration with API Key
-If you generated an Agent Key from the Luxray Web Dashboard:
+#### Manual Registration with Dashboard Credentials
+If the Luxray dashboard issued an agent ID, workspace ID, and token, import them
+directly (the token is read from stdin so it stays out of shell history):
 ```bash
-luxray-agent register --api-key <YOUR_AGENT_API_KEY>
+luxray-agent login --agent-id <AGENT_ID> --workspace <WORKSPACE_ID> --token-stdin
 ```
 
 ---
@@ -65,7 +66,9 @@ The agent maintains a resilient connection, streams heartbeats, receives explora
 ## Prerequisites
 
 - **Node.js**: `v20.0.0` or higher
-- **Chromium / Playwright**: For automated browser exploration, install browser binaries when prompted:
+- **Chromium / Playwright**: The first exploration downloads the matching
+  Chromium build automatically (one-time, about 150 MB). If the download is
+  blocked, install it manually and retry:
   ```bash
   npx playwright install chromium
   ```

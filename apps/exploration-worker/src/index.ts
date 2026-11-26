@@ -15,3 +15,4 @@ export { signIn } from './auth/login.js';
 export type { LoginOptions, LoginResult, LoginStrategy, SiteCredentials } from './auth/login.js';
 export type { CrawlAuthOptions } from './crawl/crawler.js';
 export { AuthenticationFailedError } from './errors.js';
+export { installChromium, isMissingBrowserError } from './browser/playwright-install.js';
