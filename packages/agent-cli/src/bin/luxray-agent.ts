@@ -27,8 +27,20 @@ import {
 } from '../client/luxray-api-client.js';
 import type { LoginResponse, AgentPlatform, AgentArchitecture } from '@luxray/shared';
 
-const DEFAULT_API_URL = 'http://localhost:4000';
-const DEFAULT_WS_URL = 'ws://127.0.0.1:4001/v1/agent/socket';
+// Read from package.json so `-v`, help, and agent registration can never
+// disagree with the published version. The bundle lives in dist/bin, two
+// levels below the package root.
+const VERSION = (
+  JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as {
+    version: string;
+  }
+).version;
+
+// The published CLI runs against the hosted Luxray API by default. Local
+// development overrides these with --url/--ws or LUXRAY_API_URL/LUXRAY_WS_URL.
+const DEFAULT_API_URL = 'https://ugly-camel-yashdeepsingh-aeff104d.apps.mistral.run';
+const DEFAULT_WS_URL =
+  'wss://ugly-camel-yashdeepsingh-aeff104d.apps.mistral.run/v1/agent/socket';
 const DEFAULT_EXPLORE_MAX_PAGES = DEFAULT_EXPLORATION_LIMITS.maxPages;
 const DEFAULT_EXPLORE_MAX_DEPTH = DEFAULT_EXPLORATION_LIMITS.maxDepth;
 const DEFAULT_EXPLORE_JOB_MS = 10 * 60_000;
@@ -179,7 +191,7 @@ function readSecret(promptText: string): Promise<string> {
 
 function printHelp(): void {
   console.log(`
-Luxray Local Exploration Agent CLI
+Luxray Local Exploration Agent CLI ${VERSION}
 
 Usage:
   luxray-agent <command> [options]
@@ -191,6 +203,7 @@ Commands:
   start       Start the agent worker and connect to Luxray Cloud
   status      Inspect local registration and connectivity status
   logout      Clear stored credentials from this machine
+  version     Print the installed CLI version (also -v / --version)
   help        Show this help message
 
 Options for 'explore':
@@ -260,6 +273,12 @@ Environment Variables:
   LUXRAY_AUTH_HEADER   Request header for protected pages ("Name: value")
   LUXRAY_AUTH_COOKIE   Cookie header for protected pages ("name=value; ...")
   LUXRAY_CREDENTIALS_PATH Custom credentials file location
+
+Defaults:
+  API: ${DEFAULT_API_URL}
+  WS:  ${DEFAULT_WS_URL}
+  Local development:
+    --url http://localhost:4000 --ws ws://127.0.0.1:4001/v1/agent/socket
 `);
 }
 
@@ -602,12 +621,14 @@ async function resolveWorkspaceId(
 }
 
 async function handleRegister(flags: Record<string, string>): Promise<void> {
-  const apiUrl = (flags.url || process.env.LUXRAY_API_URL || DEFAULT_API_URL).replace(/\/$/, '');
+  const apiUrl = (flags.url || flags.api || process.env.LUXRAY_API_URL || DEFAULT_API_URL).replace(
+    /\/$/,
+    '',
+  );
   const wsUrl = flags.ws || process.env.LUXRAY_WS_URL || DEFAULT_WS_URL;
   const name = flags.name || process.env.LUXRAY_AGENT_NAME || os.hostname();
   const platform = os.platform() as AgentPlatform;
   const arch = os.arch() as AgentArchitecture;
-  const version = '0.1.2';
 
   let session: LoginResponse | null = null;
   let accessToken: string;
@@ -640,7 +661,7 @@ async function handleRegister(flags: Record<string, string>): Promise<void> {
       name,
       platform,
       arch,
-      version,
+      version: VERSION,
     });
 
     const creds: StoredAgentCredentials = {
@@ -672,10 +693,19 @@ To start your agent, run:
   } catch (err) {
     if (err instanceof LuxrayApiError) {
       console.error(`Registration failed: ${err.message}`);
+      if (err.status === 0) {
+        console.error(
+          'Check your connection. For a local API, pass ' +
+            '--url http://localhost:4000 --ws ws://127.0.0.1:4001/v1/agent/socket.',
+        );
+      }
     } else {
       console.error(`Registration failed: ${(err as Error).message}`);
     }
-    process.exit(1);
+    // Let stdin close naturally: forcing the process out while a piped
+    // password is still finishing trips a libuv assertion on Windows.
+    process.exitCode = 1;
+    return;
   }
 }
 
@@ -718,7 +748,10 @@ Prefer the interactive prompt or '--token-stdin' in automation scripts.
   }
 
   const wsUrl = flags.ws || process.env.LUXRAY_WS_URL || DEFAULT_WS_URL;
-  const apiUrl = (flags.url || process.env.LUXRAY_API_URL || DEFAULT_API_URL).replace(/\/$/, '');
+  const apiUrl = (flags.url || flags.api || process.env.LUXRAY_API_URL || DEFAULT_API_URL).replace(
+    /\/$/,
+    '',
+  );
   const name = flags.name || os.hostname();
 
   const creds: StoredAgentCredentials = {
@@ -1259,7 +1292,13 @@ async function handleLogout(flags: Record<string, string>): Promise<void> {
 }
 
 async function main(): Promise<void> {
-  const { command, flags, positionals } = parseArgs(process.argv.slice(2));
+  const args = process.argv.slice(2);
+  if (args.includes('-v') || args.includes('--version') || args[0] === 'version') {
+    console.log(`luxray-agent ${VERSION}`);
+    return;
+  }
+
+  const { command, flags, positionals } = parseArgs(args);
 
   switch (command) {
     case 'register':

@@ -1,6 +1,6 @@
 {
   "name": "luxray-agent",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Official local execution agent CLI for Luxray autonomous API intelligence & exploration",
   "type": "module",
   "bin": {

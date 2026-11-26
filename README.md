@@ -139,12 +139,17 @@ for adding someone to an existing workspace:
    only applied when the user does not exist yet.
 
 3. **Sign in.** The dashboard at `http://localhost:3000` asks for the email and
-   password; the API returns a short-lived bearer token. The CLI uses the same
-   credentials:
+   password; the API returns a short-lived bearer token. The published CLI
+   targets hosted Luxray by default, so point it at the local API explicitly:
 
    ```bash
-   npx luxray-agent register --workspace <workspace-id>
+   npx luxray-agent register \
+     --url http://localhost:4000 \
+     --ws ws://127.0.0.1:4001/v1/agent/socket
    ```
+
+   The stored endpoints are reused by `explore` and `start`. `LUXRAY_API_URL`
+   and `LUXRAY_WS_URL` do the same job without flags.
 
 Owners and admins can register and revoke agents. Members can register.
 Viewers can only list.
@@ -511,8 +516,21 @@ through the agent API, connects to Kafka for this agent's commands, claims the
 lease it was just issued, and crawls. The API, Postgres and the Kafka broker must
 be running; the dashboard is only a viewer.
 
+The published CLI connects to hosted Luxray by default. To crawl against the
+local stack, either register locally once:
+
 ```bash
-npx luxray-agent explore https://example.com
+npx luxray-agent register \
+  --url http://localhost:4000 \
+  --ws ws://127.0.0.1:4001/v1/agent/socket
+```
+
+…or override the stored endpoint on one command:
+
+```bash
+npx luxray-agent explore https://example.com \
+  --api http://localhost:4000 \
+  --ws ws://127.0.0.1:4001/v1/agent/socket
 ```
 
 | Flag | Default | Purpose |

@@ -11,12 +11,41 @@ Official local execution agent CLI for **[Luxray](https://github.com/luxray)** â
 ### Run directly with `npx` (No installation needed)
 ```bash
 npx luxray-agent --help
+npx luxray-agent -v
 ```
 
 ### Install globally via `npm`
 ```bash
 npm install -g luxray-agent
 ```
+
+---
+
+## Where It Connects
+
+The published CLI talks to **hosted Luxray** by default:
+
+```text
+API: https://ugly-camel-yashdeepsingh-aeff104d.apps.mistral.run
+WS:  wss://ugly-camel-yashdeepsingh-aeff104d.apps.mistral.run/v1/agent/socket
+```
+
+For local development, override both endpoints with flags or environment
+variables:
+
+```bash
+luxray-agent register \
+  --url http://localhost:4000 \
+  --ws ws://127.0.0.1:4001/v1/agent/socket
+```
+
+| Flag | Environment variable | Purpose |
+|---|---|---|
+| `--url <url>` / `--api <url>` | `LUXRAY_API_URL` | API base URL |
+| `--ws <url>` | `LUXRAY_WS_URL` | Agent WebSocket URL |
+
+`explore` and `start` reuse the endpoints stored by `register`/`login`, so
+registering against localhost keeps later commands local.
 
 ---
 
@@ -60,6 +89,7 @@ The agent maintains a resilient connection, streams heartbeats, receives explora
 | `luxray-agent explore <url>` | Run an ad-hoc local exploration and OpenAPI generation job |
 | `luxray-agent status` | Check registration status and local vault credentials |
 | `luxray-agent logout` | Revoke and purge local agent credentials |
+| `luxray-agent -v` / `--version` / `version` | Print the installed CLI version |
 
 ---
 
