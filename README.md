@@ -488,6 +488,22 @@ variable are documented in [docs/deployment-koyeb.md](docs/deployment-koyeb.md).
 PostgreSQL and Kafka are external dependencies; the API refuses to start without
 them.
 
+### Deploying the dashboard
+
+The dashboard is a Next.js app in `apps/web` and deploys to Vercel with one
+public environment variable:
+
+```bash
+NEXT_PUBLIC_API_URL=https://<api-service>.apps.mistral.run
+```
+
+Set the Vercel Root Directory to `apps/web`; `apps/web/vercel.json` builds the
+workspace dependencies first with
+`pnpm --filter "@luxray/web..." run build`. After the first deployment, add the
+Vercel origin to the API's `CORS_ORIGINS` and restart the API. Full settings,
+the environment variables, and the CORS step are documented in
+[docs/deployment-vercel.md](docs/deployment-vercel.md).
+
 ### Exploring from the terminal
 
 The shortest path to a real crawl. `explore` creates an `EXPLORATION` task
