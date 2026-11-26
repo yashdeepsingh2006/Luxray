@@ -4,8 +4,9 @@ The dashboard is the Next.js app in `apps/web`. It has exactly one environment
 variable and no server-side secrets: the browser calls the API directly with the
 signed-in user's bearer token.
 
-| Variable | Value |
+| Item | Value |
 | --- | --- |
+| Dashboard | `https://getluxray.vercel.app` |
 | `NEXT_PUBLIC_API_URL` | `https://ugly-camel-yashdeepsingh-aeff104d.apps.mistral.run` |
 
 Use the API **origin** only — no `/v1` suffix and no trailing slash. Replace the
@@ -75,18 +76,18 @@ Browser calls fail until the Vercel origin is in the API's `CORS_ORIGINS`
 allow-list. It is an exact-match list — scheme and host, no trailing slash, no
 wildcards in production.
 
-1. Copy the production domain Vercel assigned, for example
-   `https://luxray.vercel.app`. Add your custom domain too if you attach one.
+1. Copy the production domain Vercel assigned — currently
+   `https://getluxray.vercel.app`. Add your custom domain too if you attach one.
 2. In Koyeb, edit the API service and set:
 
    ```text
-   CORS_ORIGINS=https://luxray.vercel.app
+   CORS_ORIGINS=https://getluxray.vercel.app
    ```
 
    Use commas for more origins:
 
    ```text
-   CORS_ORIGINS=https://luxray.vercel.app,https://dashboard.example.com
+   CORS_ORIGINS=https://getluxray.vercel.app,https://dashboard.example.com
    ```
 
 3. Redeploy the API with **Without rebuild** (or restart the service). CORS is
@@ -98,8 +99,10 @@ listed separately, or previews will fail CORS. If you rely on previews, assign
 a stable branch domain in Vercel and allow-list that instead of every commit
 URL.
 
-The deployed API currently allows only `http://localhost:3000`, so the
-dashboard cannot call it until this step is done.
+The deployed API currently allows `http://localhost:3000` and
+`https://getluxray.vercel.app`. If the dashboard domain changes, update
+`CORS_ORIGINS` and restart the API; otherwise every browser call fails the
+preflight.
 
 ## 5. Verify
 
