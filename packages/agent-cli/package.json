@@ -15,7 +15,7 @@
   "scripts": {
     "build": "tsup",
     "clean": "tsc -b tsconfig.build.json --clean",
-    "prepublishOnly": "tsup",
+    "prepublishOnly": "pnpm --filter @luxray/capture-worker run build && pnpm --filter @luxray/exploration-worker run build && tsup",
     "test": "node --experimental-strip-types --test test/**/*.test.ts",
     "typecheck": "tsc --noEmit"
   },
