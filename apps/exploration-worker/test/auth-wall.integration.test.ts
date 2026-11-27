@@ -47,6 +47,33 @@ const INNER = `<!DOCTYPE html>
 <html><head><title>Inner</title></head>
 <body><article><p>Members only.</p></article></body></html>`;
 
+const WALLED_HOME = `<!DOCTYPE html>
+<html><head><title>Sign in</title></head>
+<body>
+  <form method="post" action="/login">
+    <input type="text" name="username">
+    <input type="password" name="password">
+    <button type="submit">Sign in</button>
+  </form>
+  <nav>
+    <a href="/public">Public</a>
+    <a href="/private">Members</a>
+    <a href="/terms">Terms</a>
+  </nav>
+</body></html>`;
+
+const PUBLIC = `<!DOCTYPE html>
+<html><head><title>Public</title></head>
+<body><main><a href="/public/inner">Inner</a></main></body></html>`;
+
+const PUBLIC_INNER = `<!DOCTYPE html>
+<html><head><title>Public inner</title></head>
+<body><article><p>Open to everyone.</p></article></body></html>`;
+
+const TERMS = `<!DOCTYPE html>
+<html><head><title>Terms</title></head>
+<body><article><p>Terms of service.</p></article></body></html>`;
+
 describe('auth keys and sign-in walls', () => {
   let server: http.Server;
   let origin: string;
@@ -68,6 +95,26 @@ describe('auth keys and sign-in walls', () => {
       if (path === '/login') {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         res.end(LOGIN);
+        return;
+      }
+      if (path === '/gated') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(WALLED_HOME);
+        return;
+      }
+      if (path === '/public') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(PUBLIC);
+        return;
+      }
+      if (path === '/public/inner') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(PUBLIC_INNER);
+        return;
+      }
+      if (path === '/terms') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(TERMS);
         return;
       }
       if (path === '/private' || path === '/private/inner') {
@@ -135,6 +182,38 @@ describe('auth keys and sign-in walls', () => {
     assert.equal(outcome.run.summary.authentication, null);
     assert.equal(seen.length, outcome.run.pages.length);
     assert.equal(seen[1]?.authRequired, true);
+  });
+
+  it('expands a gated start page to reach its public links', async () => {
+    const dir = await artifactDir();
+    const outcome = await worker.explore({
+      startUrl: `${origin}/gated`,
+      scope: { allowedDomains: ['127.0.0.1'], includeSubdomains: false },
+      limits: { maxPages: 10, maxDepth: 3, settleTimeoutMs: 300, pageTimeoutMs: 10_000 },
+      artifactDir: dir,
+    });
+
+    const visited = outcome.run.pages.map((page) => new URL(page.url).pathname);
+    // The start page is a sign-in wall: recorded as gated, never as /login.
+    assert.equal(visited[0], '/gated');
+    assert.ok(!visited.includes('/login'));
+    assert.ok(!visited.includes('/forgot'));
+
+    const start = outcome.run.pages[0];
+    assert.ok(start);
+    assert.equal(start.authRequired, true);
+    assert.equal(start.linksQueued, 3);
+
+    // Its in-scope links are still crawled, including a public child page.
+    assert.ok(visited.includes('/public'));
+    assert.ok(visited.includes('/public/inner'));
+    assert.ok(visited.includes('/terms'));
+
+    // A wall reached after the start page stays terminal.
+    const gated = outcome.run.pages.find((page) => new URL(page.url).pathname === '/private');
+    assert.ok(gated);
+    assert.equal(gated.authRequired, true);
+    assert.equal(gated.linksQueued, 0);
   });
 
   it('uses a supplied header key for protected pages and records the strategy only', async () => {

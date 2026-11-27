@@ -156,6 +156,36 @@ export class AgentClient {
   }
 
   /**
+   * Resolves once every queued WebSocket frame has been handed to the socket.
+   *
+   * `send()` returns before the bytes are written when the socket is applying
+   * backpressure. A completion frame is much larger than a progress frame, so
+   * the close handshake must wait for it instead of racing it. The caller can
+   * then close the connection knowing the terminal report is ahead of the
+   * close frame, not dropped behind it.
+   */
+  public async flushOutput(timeoutMs = 2_000): Promise<void> {
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+
+    const deadline = Date.now() + timeoutMs;
+    while (ws.bufferedAmount > 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+
+    if (ws.bufferedAmount > 0) {
+      this.logger.warn(
+        `WebSocket still has ${ws.bufferedAmount} buffered byte(s) after ${timeoutMs}ms; closing anyway.`,
+      );
+      return;
+    }
+
+    // One event-loop turn so a frame accepted by `send()` is not immediately
+    // followed by a close frame in the same tick.
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+
+  /**
    * Connects to the Luxray Cloud WebSocket server and completes the hello handshake.
    */
   public connect(): Promise<AgentConnectedMessage> {
@@ -311,8 +341,9 @@ export class AgentClient {
         const handler = this.taskMessageHandler ?? this.options.onTaskMessage;
         if (!handler) {
           // Without a runtime there is nothing to execute. Naming the frame is
-          // enough: a reconnect replays pending offers from PostgreSQL.
-          this.logger.warn(`Received ${msg.type} but no task handler is installed; ignoring it.`);
+          // enough: a reconnect replays pending offers from PostgreSQL. This is
+          // debug, not warn: a late renewal response during shutdown is normal.
+          this.logger.debug(`Received ${msg.type} but no task handler is installed; ignoring it.`);
           break;
         }
         try {

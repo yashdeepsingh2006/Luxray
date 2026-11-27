@@ -240,6 +240,10 @@ export class DeterministicCrawler {
           fingerprints,
           signal,
           anonymous,
+          // The start page gets one exception to the wall rule: a site may
+          // gate its front door while its public pages stay open. Without
+          // this, an anonymous crawl of such a site would end on page one.
+          pages.length === 0,
         );
         pages.push(observation);
         transactionsCaptured += observation.transactions;
@@ -267,7 +271,9 @@ export class DeterministicCrawler {
           Math.floor((pages.length / Math.max(1, limits.maxPages)) * 100),
         );
         const suffix = observation.authRequired
-          ? ' (authentication required; skipped)'
+          ? queued > 0
+            ? ` (authentication required; page skipped, +${queued} links followed)`
+            : ' (authentication required; skipped)'
           : observation.error
             ? ` (failed: ${observation.error})`
             : observation.duplicateOf
@@ -330,6 +336,7 @@ export class DeterministicCrawler {
     fingerprints: Map<string, string>,
     signal: AbortSignal | undefined,
     anonymous: boolean,
+    expandGatedStart: boolean,
   ): Promise<ObservationResult> {
     const { limits, scope } = this.options;
     const observedAt = Date.now();
@@ -395,7 +402,10 @@ export class DeterministicCrawler {
     }
 
     // A walled page is not the page the frontier asked for, and its links lead
-    // back into the gate. It is recorded as gated rather than expanded.
+    // back into the gate. It is recorded as gated rather than expanded — except
+    // for the start page, whose links may still include the site's public pages.
+    // Every gate reached after that stays terminal, so the sign-in flow itself
+    // is never crawled.
     if (error === null && !authRequired) {
       const seenOn = fingerprints.get(fingerprint);
       if (seenOn === undefined) {
@@ -407,7 +417,7 @@ export class DeterministicCrawler {
 
     const transactions = capture.endPage();
     const nextUrls =
-      duplicateOf === null && error === null && !authRequired
+      duplicateOf === null && error === null && (!authRequired || expandGatedStart)
         ? this.resolveLinks(hrefs, url, scope)
         : [];
 

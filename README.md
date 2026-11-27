@@ -636,7 +636,10 @@ Auth cookie (name=value; ..., blank = none):
 Both answers are read with echo disabled. Blank means an anonymous crawl: only
 pages that need no authentication are visited, and a page that answers with a
 sign-in wall is recorded with `authRequired: true` instead of being mistaken for
-the page the frontier asked for.
+the page the frontier asked for. A walled start page is the one exception: its
+in-scope links are still followed, so a site that gates its front door can still
+expose its public pages. A wall reached later in the crawl stays terminal, which
+keeps the sign-in flow itself out of the run.
 
 Three kinds of auth are supported, and they are mutually exclusive, because the
 run record has to say which one the site actually accepted:

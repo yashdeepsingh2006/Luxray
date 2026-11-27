@@ -101,12 +101,19 @@ export class SocketTaskStream implements TaskTransport {
   }
 
   /**
-   * WebSocket sends are queued synchronously by `ws`, and `disconnect()` waits
-   * for the closing handshake, so there is no broker buffer to drain here.
+   * Waits for every frame already accepted by `ws.send()` to reach the socket.
+   *
+   * WebSocket sends are queued synchronously by `ws`, but a large completion
+   * frame can sit in its sender when the socket applies backpressure. The
+   * close handshake must not overtake it, or the control plane keeps the task
+   * RUNNING until the lease expires.
    */
-  public async flush(): Promise<void> {}
+  public async flush(): Promise<void> {
+    await this.client.flushOutput();
+  }
 
   public async close(): Promise<void> {
+    await this.flush();
     this.connected = false;
     this.client.setTaskMessageHandler(null);
   }

@@ -9,7 +9,11 @@ import type {
   ExplorationReport,
   ExplorationTask,
 } from '@luxray/shared';
-import { TaskExecutor, type TaskExecutorOptions } from '../dist/execution/task-executor.js';
+import {
+  TaskExecutor,
+  type JobFinishedInfo,
+  type TaskExecutorOptions,
+} from '../dist/execution/task-executor.js';
 
 const AGENT_ID = 'agent_1';
 const NOW = Date.now();
@@ -476,5 +480,32 @@ describe('TaskExecutor', () => {
     assert.equal(executor.getRunningJobCount(), 0);
     assert.equal(count(sent, 'task.complete'), 0);
     assert.equal(count(sent, 'task.fail'), 0);
+  });
+
+  test('reports failure when the completion frame cannot be sent', async () => {
+    const finishedState: { info: JobFinishedInfo | null } = { info: null };
+    const getFinished = (): JobFinishedInfo | null => finishedState.info;
+    const { executor, sent } = buildExecutor({
+      send: (message) => {
+        sent.push(message);
+        // Everything else succeeds; only the terminal frame finds a closed
+        // transport, which is the failure mode that used to exit zero.
+        return message.type !== 'task.complete';
+      },
+      testSteps: 1,
+      testStepDelayMs: 1,
+      onJobFinished: (info) => {
+        finishedState.info = info;
+      },
+    });
+
+    executor.handleOffer(makeOffer());
+    await waitFor(() => getFinished() !== null);
+    await executor.shutdown();
+
+    assert.ok(messagesOfType(sent, 'task.complete')[0], 'the frame was attempted');
+    const finished = getFinished();
+    assert.equal(finished?.outcome, 'failed');
+    assert.match(finished?.error ?? '', /could not be sent/);
   });
 });

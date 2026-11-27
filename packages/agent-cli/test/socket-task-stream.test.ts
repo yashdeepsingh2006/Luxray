@@ -18,11 +18,16 @@ import { SocketTaskStream } from '../dist/client/socket-task-stream.js';
 class FakeAgentClient {
   public connected = true;
   public failSends = false;
+  public flushCalls = 0;
   public readonly sent: Array<{ kind: 'report' | 'page'; value: unknown }> = [];
   public handler: ((message: AgentTaskServerMessage) => void) | null = null;
 
   public isConnected(): boolean {
     return this.connected;
+  }
+
+  public async flushOutput(): Promise<void> {
+    this.flushCalls += 1;
   }
 
   public setTaskMessageHandler(
@@ -231,6 +236,9 @@ describe('SocketTaskStream', () => {
     await transport.connect();
     await transport.close();
 
+    // The terminal frame is flushed before the handler is detached, so a
+    // report written just before shutdown cannot be lost behind the close.
+    assert.equal(fake.flushCalls, 1);
     assert.equal(fake.handler, null);
     assert.equal(transport.isConnected, false);
     assert.equal(transport.report(progress()), false);

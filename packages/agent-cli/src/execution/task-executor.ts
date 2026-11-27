@@ -495,11 +495,17 @@ export class TaskExecutor {
     };
     if (!this.send(message)) {
       // Silently claiming success while the report never left the process is
-      // the worst possible failure mode; make it visible.
-      this.logger.warn(
-        `Could not report completion for task ${job.taskId}: the transport is closed. ` +
+      // the worst possible failure mode; make it visible and make the command
+      // exit non-zero instead of reporting a completion the server never saw.
+      const error =
+        'The completion report could not be sent because the agent transport is closed.';
+      this.logger.error(
+        `Could not report completion for task ${job.taskId}: ${error} ` +
           'The lease will expire and the queue will decide what happens next.',
       );
+      job.outcome = 'failed';
+      job.outcomeError = error;
+      return;
     }
     if (job.outcome === null) job.outcome = 'completed';
   }

@@ -26,7 +26,7 @@ import {
   registerAgent,
   type FetchLike,
 } from '../client/luxray-api-client.js';
-import type { LoginResponse, AgentPlatform, AgentArchitecture } from '@luxray/shared';
+import type { LoginResponse, AgentPlatform, AgentArchitecture, AgentTaskNackMessage } from '@luxray/shared';
 
 // Read from package.json so `-v`, help, and agent registration can never
 // disagree with the published version. The bundle lives in dist/bin, two
@@ -47,6 +47,14 @@ const DEFAULT_EXPLORE_MAX_DEPTH = DEFAULT_EXPLORATION_LIMITS.maxDepth;
 const DEFAULT_EXPLORE_JOB_MS = 10 * 60_000;
 /** How long to wait for the server to hand over a task we just created. */
 const OFFER_WAIT_MS = 90_000;
+/**
+ * How long to keep the task socket listening after a terminal frame.
+ *
+ * The server answers a rejected report with `task.nack`, but the job settles
+ * as soon as the frame is written. Without this window the command can exit
+ * successfully while the control plane keeps the task RUNNING.
+ */
+const TERMINAL_SETTLE_MS = 1_000;
 
 const httpFetch: FetchLike = (url, init) => fetch(url, init);
 
@@ -1088,6 +1096,10 @@ Luxray exploration
   });
   let lastOutcome: ExplorationOutcome | null = null;
   let jobSettled = false;
+  // Assigned from a socket callback after `finished` resolves, so it is read
+  // through a function: TypeScript would otherwise narrow the variable to null.
+  const terminalState: { rejection: AgentTaskNackMessage | null } = { rejection: null };
+  const getTerminalRejection = (): AgentTaskNackMessage | null => terminalState.rejection;
   let resolveFinished: (info: JobFinishedInfo) => void = () => {};
   const finished = new Promise<JobFinishedInfo>((resolve) => {
     resolveFinished = resolve;
@@ -1141,7 +1153,14 @@ Luxray exploration
     onCancel: (msg) => executor.handleCancel(msg),
     onPause: (msg) => executor.handlePause(msg),
     onRenewed: (msg) => executor.handleRenewed(msg),
-    onNack: (msg) => executor.handleNack(msg),
+    onNack: (msg) => {
+      executor.handleNack(msg);
+      // The executor has already removed a settled job, so a rejection that
+      // lands just after the terminal frame would otherwise be invisible.
+      if (msg.taskId === targetTaskId && !msg.retryable) {
+        terminalState.rejection = msg;
+      }
+    },
   };
 
   const client = new AgentClient({
@@ -1253,8 +1272,21 @@ Luxray exploration
       const result = await finished;
 
       if (result.outcome === 'completed') {
-        printExplorationSummary(lastOutcome);
-        exitCode = 0;
+        // Keep the socket and its task handler alive briefly. The control
+        // plane applies the completion asynchronously and answers a rejection
+        // with a nack; exiting on the send alone can leave the task RUNNING.
+        await new Promise((resolve) => setTimeout(resolve, TERMINAL_SETTLE_MS));
+        const rejection = getTerminalRejection();
+        if (rejection) {
+          console.error(
+            `\nThe control plane rejected the completion: ` +
+              `${rejection.code} — ${rejection.message}`,
+          );
+          exitCode = 1;
+        } else {
+          printExplorationSummary(lastOutcome);
+          exitCode = 0;
+        }
       } else if (result.outcome === 'stopped') {
         console.error(`\nExploration stopped (${result.stopReason ?? 'unknown reason'}).`);
         exitCode = 130;
