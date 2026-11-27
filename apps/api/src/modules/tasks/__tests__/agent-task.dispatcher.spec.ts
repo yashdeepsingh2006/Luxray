@@ -224,7 +224,7 @@ describe('AgentTaskDispatcher over the stream transport', () => {
     };
   }
 
-  it('publishes an offer for the assigned agent instead of writing to a socket', async () => {
+  it('publishes an offer for the assigned agent even with no live socket', async () => {
     const registration = await register('Dispatch Agent');
     const assigned = await createAssigned(registration.agent.id);
 
@@ -233,6 +233,27 @@ describe('AgentTaskDispatcher over the stream transport', () => {
     expect(offer?.leaseId).toBe(assigned.leaseId);
     expect(offer?.agentId).toBe(registration.agent.id);
     expect(transport.commands.at(-1)?.agentId).toBe(registration.agent.id);
+  });
+
+  it('also delivers an offer over the socket channel', async () => {
+    const registration = await register('Dual Channel Agent');
+    const sendTaskCommand = jest.spyOn(gateway, 'sendTaskCommand');
+
+    try {
+      const assigned = await createAssigned(registration.agent.id);
+
+      expect(sendTaskCommand).toHaveBeenCalledWith(
+        registration.agent.id,
+        expect.objectContaining({
+          type: 'task.offer',
+          agentId: registration.agent.id,
+          leaseId: assigned.leaseId,
+        }),
+      );
+      expect(transport.offers(assigned.id)).toHaveLength(1);
+    } finally {
+      sendTaskCommand.mockRestore();
+    }
   });
 
   it('applies ack, progress, checkpoint and completion reports in order', async () => {
@@ -378,6 +399,64 @@ describe('AgentTaskDispatcher over the stream transport', () => {
     const mirrored = transport.results.filter((entry) => entry.payload.taskId === assigned.id);
     expect(mirrored.map((entry) => entry.payload.sequence)).toEqual([1, 2]);
     expect(mirrored[0]?.kind).toBe('result');
+  });
+
+  it('applies reports arriving on the authenticated agent socket', async () => {
+    const registration = await register('Socket Report Agent');
+    const assigned = await createAssigned(registration.agent.id);
+    const agentId = registration.agent.id;
+    const leaseId = assigned.leaseId ?? '';
+    const agent = { id: agentId, workspaceId: WS };
+
+    await dispatcher.handleSocketMessage(agent, {
+      type: 'task.ack',
+      version: '1.0',
+      agentId,
+      taskId: assigned.id,
+      leaseId,
+      timestamp: Date.now(),
+    });
+    await dispatcher.handleSocketMessage(agent, {
+      type: 'task.complete',
+      version: '1.0',
+      agentId,
+      taskId: assigned.id,
+      leaseId,
+      summary: { pagesVisited: 0 },
+      timestamp: Date.now(),
+    });
+
+    const detail = await tasks.getTaskDetail(WS, assigned.id);
+    expect(detail.task.explorationStatus).toBe('COMPLETED');
+  });
+
+  it('stores pages arriving on the authenticated agent socket and mirrors them', async () => {
+    const registration = await register('Socket Page Agent');
+    const assigned = await createAssigned(registration.agent.id);
+    const agentId = registration.agent.id;
+    const agent = { id: agentId, workspaceId: WS };
+
+    await dispatcher.handleSocketMessage(agent, {
+      type: 'task.page',
+      version: '1.0',
+      agentId,
+      page: page(assigned.id, 1),
+      timestamp: Date.now(),
+    });
+    // A replay of the same page is a no-op, exactly like the Kafka path.
+    await dispatcher.handleSocketMessage(agent, {
+      type: 'task.page',
+      version: '1.0',
+      agentId,
+      page: page(assigned.id, 1),
+      timestamp: Date.now(),
+    });
+
+    const pages = await tasks.listTaskPages(WS, assigned.id);
+    expect(pages.map((entry) => entry.sequence)).toEqual([1]);
+    expect(
+      transport.results.filter((entry) => entry.payload.taskId === assigned.id),
+    ).toHaveLength(1);
   });
 
   it('ignores a page from an attempt that is no longer current', async () => {

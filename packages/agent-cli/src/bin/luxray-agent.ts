@@ -6,7 +6,8 @@ import { mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { CredentialVault, type StoredAgentCredentials } from '../vault/credential-vault.js';
 import { AgentClient } from '../client/agent-client.js';
-import { TaskStream } from '../client/task-stream.js';
+import { TaskStream, type TaskStreamHandlers, type TaskTransport } from '../client/task-stream.js';
+import { SocketTaskStream } from '../client/socket-task-stream.js';
 import { streamConfigFromEnv } from '@luxray/streaming';
 import { TaskExecutor, type JobFinishedInfo } from '../execution/task-executor.js';
 import {
@@ -119,6 +120,21 @@ function parseNonNegativeIntFlag(
   return parsed;
 }
 
+type TaskTransportName = 'socket' | 'kafka';
+
+/**
+ * Selects where task traffic travels.
+ *
+ * The socket is the default because it needs no extra configuration: the
+ * device already holds an agent token for the gateway. Kafka remains an
+ * opt-in for deployments that already run a broker.
+ */
+function resolveTaskTransportName(flags: Record<string, string>): TaskTransportName {
+  const raw = (flags.transport || process.env.LUXRAY_TASK_TRANSPORT || 'socket').toLowerCase();
+  if (raw === 'socket' || raw === 'kafka') return raw;
+  throw new Error(`Unknown task transport "${raw}"; expected "socket" or "kafka".`);
+}
+
 async function readStdin(): Promise<string> {
   return new Promise((resolve, reject) => {
     let content = '';
@@ -228,6 +244,7 @@ Options for 'explore':
   --no-auth                    Never send auth; crawl public pages and skip sign-in walls
   --api <url>                  API base URL (defaults to the stored one)
   --name <name>                Task name shown in the dashboard
+  --transport <mode>           Task channel: socket (default) or kafka
   --config <path>              Path to credentials file
 
 Options for 'register':
@@ -249,6 +266,7 @@ Options for 'login' (agent credentials issued by the dashboard):
 
 Options for 'start':
   --ws <url>                 Override WebSocket URL
+  --transport <mode>         Task channel: socket (default) or kafka
   --config <path>            Path to credentials file
   --max-jobs <n>             Concurrent jobs this agent runs (default 1, max 16)
   --max-job-ms <ms>          Local execution limit per TEST job (default 120000)
@@ -266,6 +284,7 @@ Environment Variables:
   LUXRAY_WORKSPACE_ID  Workspace ID
   LUXRAY_WS_URL        WebSocket gateway URL
   LUXRAY_API_URL       API base URL
+  LUXRAY_TASK_TRANSPORT Task channel: socket (default) or kafka
   LUXRAY_EMAIL         Account email (non-interactive registration)
   LUXRAY_PASSWORD      Account password (discouraged; prefer --password-stdin)
   LUXRAY_SITE_USERNAME Target-site username for --login-url crawls
@@ -789,6 +808,16 @@ Or configure environment variables (LUXRAY_AGENT_ID, LUXRAY_AGENT_TOKEN, LUXRAY_
   const wsUrl = flags.ws || creds.wsUrl;
   const headless = flags.headed !== 'true';
   const artifactRoot = flags.out ? flags.out : join(os.homedir(), '.luxray', 'runs');
+  const transportName = resolveTaskTransportName(flags);
+  // Devices use the authenticated agent socket by default. Only a deployment
+  // that opts into Kafka needs broker settings, and only then is the streaming
+  // config (and its localhost fallback) ever consulted.
+  const streamConfig =
+    transportName === 'kafka'
+      ? streamConfigFromEnv(process.env, {
+          clientId: `luxray-agent-${creds.agentId}`,
+        })
+      : null;
 
   console.log(`
 Starting Luxray Agent:
@@ -796,13 +825,9 @@ Starting Luxray Agent:
   Name:       ${creds.name}
   Workspace:  ${creds.workspaceId}
   Gateway:    ${wsUrl}
+  Transport:  ${transportName}${streamConfig ? ` (${streamConfig.brokers.join(', ')})` : ' (authenticated socket)'}
   Artifacts:  ${artifactRoot}
 `);
-
-  const streamConfig = streamConfigFromEnv(process.env, {
-    clientId: `luxray-agent-${creds.agentId}`,
-  });
-  console.log(`  Kafka:      ${streamConfig.brokers.join(', ')}`);
 
   const worker = new ExplorationWorker({ headless });
   const explorationLogger = {
@@ -812,12 +837,11 @@ Starting Luxray Agent:
     debug: () => {},
   };
 
-  let client: AgentClient;
-  let stream: TaskStream | null = null;
+  let stream: TaskTransport | null = null;
   const executor = new TaskExecutor({
     agentId: creds.agentId,
-    // Reports leave over Kafka. The socket cannot carry them any more: the
-    // server nacks task frames with WRONG_TRANSPORT.
+    // Reports leave over the selected transport. A transport that is not open
+    // returns false, which the executor treats as a transient gap.
     send: (message) => stream?.report(message) ?? false,
     maxConcurrentJobs: parsePositiveIntFlag(flags['max-jobs'], 1, 16),
     maxJobDurationMs: parsePositiveIntFlag(flags['max-job-ms'], 120_000, 86_400_000),
@@ -851,21 +875,15 @@ Starting Luxray Agent:
       : undefined,
   });
 
-  stream = new TaskStream({
-    config: streamConfig,
-    agentId: creds.agentId,
-    workspaceId: creds.workspaceId,
-    handlers: {
-      onOffer: (msg) => executor.handleOffer(msg),
-      onCancel: (msg) => executor.handleCancel(msg),
-      onPause: (msg) => executor.handlePause(msg),
-      onRenewed: (msg) => executor.handleRenewed(msg),
-      onNack: (msg) => executor.handleNack(msg),
-    },
-    logger: explorationLogger,
-  });
+  const taskHandlers: TaskStreamHandlers = {
+    onOffer: (msg) => executor.handleOffer(msg),
+    onCancel: (msg) => executor.handleCancel(msg),
+    onPause: (msg) => executor.handlePause(msg),
+    onRenewed: (msg) => executor.handleRenewed(msg),
+    onNack: (msg) => executor.handleNack(msg),
+  };
 
-  client = new AgentClient({
+  const client = new AgentClient({
     wsUrl,
     agentId: creds.agentId,
     token: creds.token,
@@ -880,6 +898,22 @@ Starting Luxray Agent:
       }
     },
   });
+
+  stream =
+    transportName === 'kafka'
+      ? new TaskStream({
+          // resolveTaskTransportName only allows kafka when the config exists.
+          config: streamConfig!,
+          agentId: creds.agentId,
+          workspaceId: creds.workspaceId,
+          handlers: taskHandlers,
+          logger: explorationLogger,
+        })
+      : new SocketTaskStream({
+          client,
+          handlers: taskHandlers,
+          logger: explorationLogger,
+        });
 
   let stopping = false;
   const shutdown = (): void => {
@@ -903,27 +937,32 @@ Starting Luxray Agent:
   process.on('SIGTERM', shutdown);
 
   try {
-    await stream.connect();
+    // The socket authenticates the device, so it connects first for both
+    // transports: a revoked token must fail before any task traffic starts.
+    await client.connect();
   } catch (err) {
-    // No silent fallback to the socket: the socket no longer carries tasks, so
-    // an agent that "connected" without Kafka would accept work and be unable
-    // to report a byte of it.
-    console.error(`Cannot start execution: ${(err as Error).message}`);
+    console.error(`Failed to connect to the agent gateway: ${(err as Error).message}`);
+    await client.disconnect().catch(() => {});
     await worker.dispose().catch(() => {});
     process.exitCode = 1;
     return;
   }
 
   try {
-    await client.connect();
-    console.log('Agent is online and waiting for exploration tasks.\nPress Ctrl+C to stop.');
-  } catch (err: any) {
-    console.error(`Failed to connect to gateway: ${err.message}`);
-    await stream.close().catch(() => {});
-    await executor.shutdown();
+    await stream.connect();
+  } catch (err) {
+    const hint =
+      transportName === 'kafka'
+        ? ' Start it with `docker compose up -d kafka` or point KAFKA_BROKERS at a broker; the default socket transport needs neither.'
+        : '';
+    console.error(`Cannot start the ${transportName} task transport: ${(err as Error).message}.${hint}`);
+    await client.disconnect().catch(() => {});
     await worker.dispose().catch(() => {});
     process.exitCode = 1;
+    return;
   }
+
+  console.log('Agent is online and waiting for exploration tasks.\nPress Ctrl+C to stop.');
 }
 
 async function handleExplore(
@@ -983,9 +1022,13 @@ Register or import this agent first:
     : join(os.homedir(), '.luxray', 'runs');
   const apiUrl = (flags.api || flags.url || creds.apiUrl).replace(/\/$/, '');
   const wsUrl = flags.ws || creds.wsUrl;
-  const streamConfig = streamConfigFromEnv(process.env, {
-    clientId: `luxray-agent-${creds.agentId}`,
-  });
+  const transportName = resolveTaskTransportName(flags);
+  const streamConfig =
+    transportName === 'kafka'
+      ? streamConfigFromEnv(process.env, {
+          clientId: `luxray-agent-${creds.agentId}`,
+        })
+      : null;
 
   // Ask before touching the network or the control plane: a crawl that needs a
   // session should fail here, at the prompt, not 13 pages into a login wall.
@@ -1024,7 +1067,7 @@ Luxray exploration
   Artifacts:    ${artifactRoot}
   Browser:      ${headless ? 'headless' : 'visible'}
   Sign-in:      ${signInLine}
-  Kafka:        ${streamConfig.brokers.join(', ')}
+  Transport:    ${transportName}${streamConfig ? ` (${streamConfig.brokers.join(', ')})` : ' (authenticated socket)'}
   Agent:        ${creds.agentId}
 `);
 
@@ -1050,8 +1093,7 @@ Luxray exploration
     resolveFinished = resolve;
   });
 
-  let client: AgentClient;
-  let stream: TaskStream | null = null;
+  let stream: TaskTransport | null = null;
   const executor = new TaskExecutor({
     agentId: creds.agentId,
     send: (message) => stream?.report(message) ?? false,
@@ -1094,21 +1136,15 @@ Luxray exploration
     },
   });
 
-  stream = new TaskStream({
-    config: streamConfig,
-    agentId: creds.agentId,
-    workspaceId: creds.workspaceId,
-    handlers: {
-      onOffer: (msg) => executor.handleOffer(msg),
-      onCancel: (msg) => executor.handleCancel(msg),
-      onPause: (msg) => executor.handlePause(msg),
-      onRenewed: (msg) => executor.handleRenewed(msg),
-      onNack: (msg) => executor.handleNack(msg),
-    },
-    logger,
-  });
+  const taskHandlers: TaskStreamHandlers = {
+    onOffer: (msg) => executor.handleOffer(msg),
+    onCancel: (msg) => executor.handleCancel(msg),
+    onPause: (msg) => executor.handlePause(msg),
+    onRenewed: (msg) => executor.handleRenewed(msg),
+    onNack: (msg) => executor.handleNack(msg),
+  };
 
-  client = new AgentClient({
+  const client = new AgentClient({
     wsUrl,
     agentId: creds.agentId,
     token: creds.token,
@@ -1124,6 +1160,21 @@ Luxray exploration
       }
     },
   });
+
+  stream =
+    transportName === 'kafka'
+      ? new TaskStream({
+          config: streamConfig!,
+          agentId: creds.agentId,
+          workspaceId: creds.workspaceId,
+          handlers: taskHandlers,
+          logger,
+        })
+      : new SocketTaskStream({
+          client,
+          handlers: taskHandlers,
+          logger,
+        });
 
   let stopping = false;
   const interrupt = (): void => {
@@ -1144,16 +1195,32 @@ Luxray exploration
   process.on('SIGTERM', interrupt);
 
   let exitCode = 0;
+
   try {
-    await stream.connect();
+    // The socket authenticates the device, so it connects first for both
+    // transports: a revoked token must fail before any task is created.
+    await client.connect();
   } catch (err) {
-    console.error(`Cannot start the Kafka transport: ${(err as Error).message}`);
+    console.error(`Failed to connect to the agent gateway: ${(err as Error).message}`);
+    await client.disconnect().catch(() => {});
     await worker.dispose().catch(() => {});
     process.exit(1);
   }
 
   try {
-    await client.connect();
+    await stream.connect();
+  } catch (err) {
+    const hint =
+      transportName === 'kafka'
+        ? ' Start it with `docker compose up -d kafka` or point KAFKA_BROKERS at a broker; the default socket transport needs neither.'
+        : '';
+    console.error(`Cannot start the ${transportName} task transport: ${(err as Error).message}.${hint}`);
+    await client.disconnect().catch(() => {});
+    await worker.dispose().catch(() => {});
+    process.exit(1);
+  }
+
+  try {
     console.log(`Connected as agent ${creds.agentId}. Creating the exploration task...`);
 
     const { task } = await createAgentExplorationTask(httpFetch, apiUrl, creds.token, {

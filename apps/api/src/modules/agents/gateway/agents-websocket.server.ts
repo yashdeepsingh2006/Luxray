@@ -16,6 +16,8 @@ import type {
   AgentRevokedMessage,
   AgentTaskClientMessage,
   AgentTaskNackMessage,
+  AgentTaskPageMessage,
+  AgentTaskServerMessage,
 } from '@luxray/shared';
 import { AgentsService } from '../services/agents.service';
 import { CONFIG, type AppConfig } from '../../../config/app-config';
@@ -32,10 +34,9 @@ interface ActiveConnection {
 /**
  * Lifecycle hooks implemented by the tasks module.
  *
- * Task traffic itself no longer crosses this socket: offers, control frames and
- * reports travel over Kafka, where the durable task row remains the authority.
- * The gateway owns transport and authentication only, so the only thing it has
- * left to report is presence.
+ * Task traffic can travel over this socket or over Kafka. The durable task row
+ * remains the authority either way. The gateway owns transport and
+ * authentication only; lease decisions belong to the tasks module.
  */
 export interface AgentLifecycleHandler {
   /** Called after a successful handshake, so pending offers can be replayed. */
@@ -43,6 +44,20 @@ export interface AgentLifecycleHandler {
   /** Called when the authenticated socket closes. */
   onAgentDisconnected?(agentId: string): void;
 }
+
+/**
+ * Task frames that may arrive on an authenticated agent socket.
+ *
+ * The gateway does not interpret them: the tasks module installs a handler and
+ * owns every lease decision. The socket is the default transport for devices
+ * that cannot or should not reach Kafka directly.
+ */
+export type AgentSocketTaskMessage = AgentTaskClientMessage | AgentTaskPageMessage;
+
+export type AgentSocketTaskHandler = (
+  agent: { readonly id: string; readonly workspaceId: string },
+  message: AgentSocketTaskMessage,
+) => Promise<void>;
 
 const AGENT_TASK_CLIENT_TYPES: ReadonlySet<string> = new Set<AgentTaskClientMessage['type']>([
   'task.ack',
@@ -72,6 +87,7 @@ export class AgentsWebSocketServer implements OnModuleInit, OnModuleDestroy {
   private unsubscribeRevocation: (() => void) | null = null;
   private unsubscribeRotation: (() => void) | null = null;
   private lifecycleHandler: AgentLifecycleHandler | null = null;
+  private taskHandler: AgentSocketTaskHandler | null = null;
   /**
    * Per-connection promise chain. Messages are executed one at a time in the
    * order they arrived, which is what makes acknowledgement followed by a
@@ -80,9 +96,9 @@ export class AgentsWebSocketServer implements OnModuleInit, OnModuleDestroy {
   private readonly inboundChains = new Map<string, Promise<void>>();
   private readonly heartbeatIntervalMs = 10_000;
 
-  private static readonly MAX_PAYLOAD_BYTES = 64 * 1024;
+  private static readonly MAX_PAYLOAD_BYTES = 4 * 1024 * 1024;
   private static readonly RATE_LIMIT_WINDOW_MS = 10_000;
-  private static readonly RATE_LIMIT_MAX_MESSAGES = 50;
+  private static readonly RATE_LIMIT_MAX_MESSAGES = 500;
   private static readonly HANDSHAKE_TIMEOUT_MS = 10_000;
 
   constructor(
@@ -153,7 +169,7 @@ export class AgentsWebSocketServer implements OnModuleInit, OnModuleDestroy {
         const address = wss.address();
         const actualPort = typeof address === 'object' && address ? address.port : port;
         this.logger.log(
-          `Agent gateway listening on ws://${host}:${actualPort}${path} (maxPayload: 64KB)`,
+          `Agent gateway listening on ws://${host}:${actualPort}${path} (maxPayload: 4MB)`,
         );
         resolve(actualPort);
       });
@@ -175,6 +191,33 @@ export class AgentsWebSocketServer implements OnModuleInit, OnModuleDestroy {
    */
   public setLifecycleHandler(handler: AgentLifecycleHandler | null): void {
     this.lifecycleHandler = handler;
+  }
+
+  /**
+   * Installs the task-frame handler. Registered by the tasks module; without
+   * it the gateway can authenticate a device but cannot execute anything, so
+   * task frames are rejected instead of being silently dropped.
+   */
+  public setTaskHandler(handler: AgentSocketTaskHandler | null): void {
+    this.taskHandler = handler;
+  }
+
+  /**
+   * Sends one task command to a connected agent.
+   *
+   * Returns false when the agent has no live socket. Callers keep their durable
+   * record either way: an offer is in PostgreSQL and is replayed on reconnect.
+   */
+  public sendTaskCommand(agentId: string, message: AgentTaskServerMessage): boolean {
+    const active = this.activeConnections.get(agentId);
+    if (!active || active.ws.readyState !== WebSocket.OPEN) return false;
+
+    try {
+      active.ws.send(JSON.stringify(message));
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   public isAgentConnected(agentId: string): boolean {
@@ -335,20 +378,32 @@ export class AgentsWebSocketServer implements OnModuleInit, OnModuleDestroy {
   private async handleMessage(
     ws: WebSocket,
     connectionId: string,
-    _agent: AuthenticatedAgent,
+    agent: AuthenticatedAgent,
     msg: AgentProtocolMessage,
   ): Promise<void> {
-    if (isAgentTaskClientMessage(msg)) {
-      // The socket is no longer a task channel. A nack over the same socket is
-      // the only way the sender learns its report went nowhere: silently
-      // dropping it would leave the lease to expire with no explanation.
-      this.sendTaskNack(
-        ws,
-        msg,
-        'WRONG_TRANSPORT',
-        'Task reports must be published to Kafka (luxray.agent.reports), not sent over this socket.',
-        false,
-      );
+    if (isAgentTaskClientMessage(msg) || msg.type === 'task.page') {
+      const handler = this.taskHandler;
+      if (!handler) {
+        if (isAgentTaskClientMessage(msg)) {
+          this.sendTaskNack(
+            ws,
+            msg,
+            'TRANSPORT_UNAVAILABLE',
+            'This server cannot apply task reports over the agent socket.',
+            false,
+          );
+        } else {
+          this.sendError(
+            ws,
+            'TRANSPORT_UNAVAILABLE',
+            'This server cannot apply task pages over the agent socket.',
+            false,
+          );
+        }
+        return;
+      }
+
+      await handler(agent, msg);
       return;
     }
 

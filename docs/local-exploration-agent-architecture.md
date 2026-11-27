@@ -109,23 +109,23 @@ By delegating the browser execution plane to a lightweight, user-owned local age
 
 ## 4. Communication Protocol: Two-Tier Architecture
 
-> **Implementation note (current code).** The proposal below was revised while
-> building the agent. Task dispatch, reports, page results and lifecycle events
-> travel over Kafka (`luxray.agent.commands`, `luxray.agent.reports`,
-> `luxray.crawl.results`, `luxray.tasks.events`), and the outbound WebSocket at
-> `/v1/agent/socket` now carries only the hello handshake, heartbeats and
-> revocation notices. The API and the agent fail fast when no broker is
-> reachable (`StreamUnavailableError`) rather than falling back to the socket.
-> Postgres remains the authority: every report is re-validated against the leased
-> task row. Batched observation ingestion over HTTP/2 is still not implemented;
-> run artifacts stay on the machine that crawled.
+> **Implementation note (current code).** Task traffic defaults to the
+> authenticated agent WebSocket: after the hello handshake, the same connection
+> carries offers, control frames, reports and page observations, so a device
+> needs no broker credentials. Kafka remains available as an opt-in transport
+> (`--transport kafka`) and is still used internally by the API
+> (`luxray.agent.commands`, `luxray.agent.reports`, `luxray.crawl.results`,
+> `luxray.tasks.events`). The API fails fast when its own broker is unreachable
+> (`StreamUnavailableError`); devices do not. Postgres remains the authority:
+> every report is re-validated against the leased task row. Batched observation
+> ingestion over HTTP/2 is still not implemented; run artifacts stay on the
+> machine that crawled.
 >
-> Page observations and agent reports share `luxray.agent.reports`. Both are
-> keyed by `taskId`, so one task's pages and the completion that closes the same
-> attempt stay in a single partition order, and the control plane applies every
-> page before the report. `luxray.crawl.results` is now a server-side mirror,
-> published only after PostgreSQL accepted the page, so downstream consumers
-> never see an observation the control plane failed to store.
+> Page observations and agent reports share one ordered channel: frame order on
+> the socket, and one `taskId` partition on Kafka. Either way the control plane
+> applies every page before the report. `luxray.crawl.results` is a server-side
+> mirror, published only after PostgreSQL accepted the page, so downstream
+> consumers never see an observation the control plane failed to store.
 >
 > An exploration completion carries a structured `report` (attempt, timings,
 > limits, totals, authentication summary, `pageCount`, `pageDigest`, artifact

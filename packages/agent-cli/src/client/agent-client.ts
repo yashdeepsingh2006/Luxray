@@ -9,6 +9,10 @@ import type {
   AgentErrorMessage,
   AgentRevokedMessage,
   AgentStatusMessage,
+  AgentTaskClientMessage,
+  AgentTaskPageMessage,
+  AgentTaskServerMessage,
+  CrawlPageResult,
 } from '@luxray/shared';
 
 export type AgentClientState =
@@ -35,6 +39,14 @@ export interface AgentClientOptions {
   onRevoked?: (msg: AgentRevokedMessage) => void;
   onError?: (err: Error) => void;
   onDisconnect?: (code: number, reason: string) => void;
+  /**
+   * Receives task commands pushed over this socket.
+   *
+   * Installed by the task transport, which owns the executor handlers. The
+   * socket is also the connection that authenticates the device, so task
+   * commands on it inherit that identity instead of a separate broker login.
+   */
+  onTaskMessage?: (msg: AgentTaskServerMessage) => void;
   logger?: {
     info: (...args: any[]) => void;
     warn: (...args: any[]) => void;
@@ -52,6 +64,7 @@ export class AgentClient {
   private isIntentionallyClosed = false;
   private activeHeartbeatIntervalMs = 10000;
   private connectionId: string | null = null;
+  private taskMessageHandler: ((msg: AgentTaskServerMessage) => void) | null = null;
 
   private readonly wsUrl: string;
   private readonly agentId: string;
@@ -93,6 +106,53 @@ export class AgentClient {
 
   public isConnected(): boolean {
     return this.state === 'connected' && this.ws?.readyState === WebSocket.OPEN;
+  }
+
+  /**
+   * Installs the handler for task commands arriving on this socket.
+   *
+   * Passing null detaches it, which is what the transport does on shutdown so
+   * a closing run cannot execute a command it has already abandoned.
+   */
+  public setTaskMessageHandler(
+    handler: ((msg: AgentTaskServerMessage) => void) | null,
+  ): void {
+    this.taskMessageHandler = handler;
+  }
+
+  /**
+   * Sends one task report over the socket.
+   *
+   * Returns false when the socket is not open, matching the Kafka transport's
+   * contract: the executor lets the lease expire instead of claiming a report
+   * that never left the process.
+   */
+  public sendTaskMessage(message: AgentTaskClientMessage): boolean {
+    return this.sendProtocolFrame(message);
+  }
+
+  /** Streams one observed page over the socket, in order with reports. */
+  public sendTaskPage(page: CrawlPageResult): boolean {
+    const message: AgentTaskPageMessage = {
+      type: 'task.page',
+      version: '1.0',
+      agentId: this.agentId,
+      page,
+      timestamp: Date.now(),
+    };
+    return this.sendProtocolFrame(message);
+  }
+
+  private sendProtocolFrame(message: AgentProtocolMessage): boolean {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+
+    try {
+      this.ws.send(JSON.stringify(message));
+      return true;
+    } catch (err: any) {
+      this.logger.warn(`Failed to send ${message.type}:`, err.message);
+      return false;
+    }
   }
 
   /**
@@ -243,9 +303,27 @@ export class AgentClient {
         break;
       }
 
+      case 'task.offer':
+      case 'task.cancel':
+      case 'task.pause':
+      case 'task.renewed':
+      case 'task.nack': {
+        const handler = this.taskMessageHandler ?? this.options.onTaskMessage;
+        if (!handler) {
+          // Without a runtime there is nothing to execute. Naming the frame is
+          // enough: a reconnect replays pending offers from PostgreSQL.
+          this.logger.warn(`Received ${msg.type} but no task handler is installed; ignoring it.`);
+          break;
+        }
+        try {
+          handler(msg);
+        } catch (err: any) {
+          this.logger.error(`Task handler failed for ${msg.type}:`, err.message);
+        }
+        break;
+      }
+
       default:
-        // Task frames do not travel over this socket any more. One arriving
-        // here is either a stale server or a bug worth noticing.
         this.logger.debug('Unhandled message type:', (msg as any).type);
     }
   }

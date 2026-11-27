@@ -158,15 +158,12 @@ inlined at build time. Add the dashboard origin to `CORS_ORIGINS` on the API.
 
 ```bash
 LUXRAY_WS_URL=wss://<service>.koyeb.app/v1/agent/socket
-KAFKA_BROKERS=<same-broker-as-the-api>
-KAFKA_SSL=true
-KAFKA_SASL_MECHANISM=scram-sha-512
-KAFKA_SASL_USERNAME=<broker-user>
-KAFKA_SASL_PASSWORD=<broker-password>
 ```
 
-The agent uses the socket only for the hello handshake, heartbeats and
-revocation notices; task offers, reports and crawl pages travel over Kafka.
+No Kafka settings are needed on the device: task offers, reports and crawl pages
+travel over the authenticated socket. The API still needs Kafka (above) for its
+internal event bridge and for agents that opt into `--transport kafka`; those
+devices use the same `KAFKA_*` values the API does.
 
 ## Troubleshooting
 

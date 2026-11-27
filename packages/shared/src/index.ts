@@ -641,6 +641,7 @@ export type AgentProtocolMessageType =
   | 'task.renewed'
   | 'task.cancel'
   | 'task.pause'
+  | 'task.page'
   | 'task.nack';
 
 export interface BaseAgentMessage {
@@ -835,6 +836,20 @@ export interface AgentTaskNackMessage extends BaseAgentMessage {
   readonly retryable: boolean;
 }
 
+/**
+ * One streamed page observation sent over the agent socket.
+ *
+ * Kept separate from {@link AgentTaskClientMessage}: pages are observations,
+ * not lease actions, and the executor never produces them. On the socket they
+ * share the connection and its ordering, so a completion can never overtake the
+ * pages it describes.
+ */
+export interface AgentTaskPageMessage extends BaseAgentMessage {
+  readonly type: 'task.page';
+  readonly agentId: string;
+  readonly page: CrawlPageResult;
+}
+
 /** Messages an authenticated agent may send for task execution. */
 export type AgentTaskClientMessage =
   | AgentTaskAckMessage
@@ -861,6 +876,7 @@ export type AgentProtocolMessage =
   | AgentErrorMessage
   | AgentRevokedMessage
   | AgentTaskClientMessage
+  | AgentTaskPageMessage
   | AgentTaskServerMessage;
 
 

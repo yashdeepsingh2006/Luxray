@@ -4,8 +4,10 @@ import type {
   AgentTaskClientMessage,
   AgentTaskNackMessage,
   AgentTaskOfferMessage,
+  AgentTaskPageMessage,
   AgentTaskPauseMessage,
   AgentTaskRenewedMessage,
+  AgentTaskServerMessage,
   CrawlPageResult,
   ExplorationTask,
   StreamEnvelope,
@@ -50,6 +52,7 @@ export class AgentTaskDispatcher implements AgentLifecycleHandler, OnModuleInit,
     });
 
     this.gateway.setLifecycleHandler(this);
+    this.gateway.setTaskHandler((agent, message) => this.handleSocketMessage(agent, message));
     this.unsubscribeAssignment = this.tasks.onAssignment((task) => {
       void this.offer(task).catch((error: unknown) => {
         this.logger.error(
@@ -80,6 +83,7 @@ export class AgentTaskDispatcher implements AgentLifecycleHandler, OnModuleInit,
     this.unsubscribeControl = null;
     this.unsubscribeLifecycle?.();
     this.unsubscribeLifecycle = null;
+    this.gateway.setTaskHandler(null);
     this.gateway.setLifecycleHandler(null);
   }
 
@@ -108,7 +112,7 @@ export class AgentTaskDispatcher implements AgentLifecycleHandler, OnModuleInit,
   /* ---------------------------------------------------------------------- */
 
   /**
-   * Applies one report record.
+   * Applies one report record from Kafka.
    *
    * A domain rejection is answered with a `task.nack` and then acknowledged to
    * Kafka: redelivering it would produce the same rejection forever and block
@@ -116,9 +120,35 @@ export class AgentTaskDispatcher implements AgentLifecycleHandler, OnModuleInit,
    * rethrown so the offset stays uncommitted and the record is retried.
    */
   private async handleReport(envelope: StreamEnvelope<AgentTaskClientMessage>): Promise<void> {
-    const agent = { id: envelope.agentId, workspaceId: envelope.workspaceId };
-    const message = envelope.payload;
+    await this.applyReportSafely(
+      { id: envelope.agentId, workspaceId: envelope.workspaceId },
+      envelope.payload,
+    );
+  }
 
+  /**
+   * Applies one frame received on an authenticated agent socket.
+   *
+   * The socket handler has the same authority rules as the Kafka consumer: the
+   * authenticated identity, not the frame's `agentId`, decides whose task is
+   * touched. Pages are observations; everything else is a lease action.
+   */
+  public async handleSocketMessage(
+    agent: { readonly id: string; readonly workspaceId: string },
+    message: AgentTaskClientMessage | AgentTaskPageMessage,
+  ): Promise<void> {
+    if (message.type === 'task.page') {
+      await this.handleAgentPage(agent, message.page);
+      return;
+    }
+
+    await this.applyReportSafely(agent, message);
+  }
+
+  private async applyReportSafely(
+    agent: { readonly id: string; readonly workspaceId: string },
+    message: AgentTaskClientMessage,
+  ): Promise<void> {
     try {
       await this.applyReport(agent, message);
     } catch (error) {
@@ -251,7 +281,24 @@ export class AgentTaskDispatcher implements AgentLifecycleHandler, OnModuleInit,
       timestamp: Date.now(),
     };
 
-    await this.bridge.publishCommand(agent.id, agent.workspaceId, nack);
+    await this.publishCommand(agent.id, agent.workspaceId, nack);
+  }
+
+  /**
+   * Delivers one command to an agent over every available channel.
+   *
+   * The socket is the default channel for devices that should not reach Kafka;
+   * Kafka remains the durable channel for older agents and other deployments.
+   * A socket write is best effort, so a Kafka failure is still reported to the
+   * caller even though the connected device may already have the command.
+   */
+  private async publishCommand(
+    agentId: string,
+    workspaceId: string,
+    message: AgentTaskServerMessage,
+  ): Promise<void> {
+    this.gateway.sendTaskCommand(agentId, message);
+    await this.bridge.publishCommand(agentId, workspaceId, message);
   }
 
   /* ---------------------------------------------------------------------- */
@@ -274,9 +321,9 @@ export class AgentTaskDispatcher implements AgentLifecycleHandler, OnModuleInit,
     };
 
     // No presence check: the record waits in the topic until the agent's
-    // consumer reads it. An agent that never returns simply lets the lease
-    // expire, which is the same outcome as before with a simpler rule.
-    await this.bridge.publishCommand(task.assignedAgentId, task.workspaceId, message);
+    // consumer reads it, and a connected socket receives it immediately. An
+    // agent that never returns simply lets the lease expire.
+    await this.publishCommand(task.assignedAgentId, task.workspaceId, message);
   }
 
   private async sendControl(event: TaskControlEvent): Promise<void> {
@@ -289,7 +336,7 @@ export class AgentTaskDispatcher implements AgentLifecycleHandler, OnModuleInit,
         reason: event.reason,
         timestamp: Date.now(),
       };
-      await this.bridge.publishCommand(event.agentId, event.workspaceId, message);
+      await this.publishCommand(event.agentId, event.workspaceId, message);
       return;
     }
 
@@ -300,7 +347,7 @@ export class AgentTaskDispatcher implements AgentLifecycleHandler, OnModuleInit,
       reason: event.reason,
       timestamp: Date.now(),
     };
-    await this.bridge.publishCommand(event.agentId, event.workspaceId, message);
+    await this.publishCommand(event.agentId, event.workspaceId, message);
   }
 
   private async sendRenewed(agentId: string, task: ExplorationTask): Promise<void> {
@@ -313,7 +360,7 @@ export class AgentTaskDispatcher implements AgentLifecycleHandler, OnModuleInit,
       leaseExpiresAt: task.leaseExpiresAt,
       timestamp: Date.now(),
     };
-    await this.bridge.publishCommand(agentId, task.workspaceId, message);
+    await this.publishCommand(agentId, task.workspaceId, message);
   }
 
   /* ---------------------------------------------------------------------- */
@@ -329,13 +376,27 @@ export class AgentTaskDispatcher implements AgentLifecycleHandler, OnModuleInit,
    * statement of fact rather than of intent.
    */
   private async handleResult(envelope: StreamEnvelope<CrawlPageResult>): Promise<void> {
-    const page = envelope.payload;
-    const written = await this.tasks.recordCrawlPages(
-      envelope.workspaceId,
-      envelope.agentId,
-      page.taskId,
-      [page],
+    await this.handleAgentPage(
+      { id: envelope.agentId, workspaceId: envelope.workspaceId },
+      envelope.payload,
     );
+  }
+
+  /**
+   * Persists one page from either transport, then mirrors it.
+   *
+   * The page is matched against the task's current agent and attempt, so a page
+   * from a fenced execution is stored nowhere. Only a page the control plane
+   * actually wrote is mirrored to the results topic, which keeps that topic a
+   * statement of fact rather than of intent.
+   */
+  private async handleAgentPage(
+    agent: { readonly id: string; readonly workspaceId: string },
+    page: CrawlPageResult,
+  ): Promise<void> {
+    const written = await this.tasks.recordCrawlPages(agent.workspaceId, agent.id, page.taskId, [
+      page,
+    ]);
     if (written === 0) {
       this.logger.debug(
         `Page ${page.sequence} of task ${page.taskId} was fenced or already stored.`,
@@ -344,6 +405,14 @@ export class AgentTaskDispatcher implements AgentLifecycleHandler, OnModuleInit,
     }
 
     try {
+      const envelope: StreamEnvelope<CrawlPageResult> = {
+        envelope: 1,
+        kind: 'result',
+        agentId: agent.id,
+        workspaceId: agent.workspaceId,
+        sentAt: Date.now(),
+        payload: page,
+      };
       await this.bridge.publishResult(envelope);
     } catch (error) {
       // The row is durable; a failed mirror is a lost notification, not a lost

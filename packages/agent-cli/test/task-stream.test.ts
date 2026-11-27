@@ -8,7 +8,6 @@ import type {
 } from '@luxray/shared';
 import {
   STREAM_TOPICS,
-  StreamProtocolError,
   StreamUnavailableError,
   type StreamConfig,
   type StreamMessage,
@@ -302,7 +301,14 @@ describe('TaskStream', () => {
 
     await assert.rejects(
       () => subscriber.deliver('{"envelope":1,"kind":"task"}'),
-      StreamProtocolError,
+      (error: unknown) => {
+        // The bundle carries its own copy of the streaming package, so the
+        // class identity differs from the one imported here. Name and message
+        // are the contract the subscriber actually sees.
+        assert.equal((error as Error).name, 'StreamProtocolError');
+        assert.match((error as Error).message, /agentId/);
+        return true;
+      },
     );
   });
 

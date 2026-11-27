@@ -2,13 +2,20 @@ import { test, describe, before, after } from 'node:test';
 import * as assert from 'node:assert/strict';
 import { WebSocketServer, WebSocket } from 'ws';
 import { AgentClient } from '../dist/client/agent-client.js';
-import type { AgentHeartbeatMessage, AgentRevokedMessage } from '@luxray/shared';
+import type {
+  AgentHeartbeatMessage,
+  AgentRevokedMessage,
+  AgentTaskOfferMessage,
+  AgentTaskServerMessage,
+  CrawlPageResult,
+} from '@luxray/shared';
 
 describe('AgentClient', () => {
   let wss: WebSocketServer;
   let serverPort: number;
   let receivedHello: any = null;
   let receivedHeartbeats: AgentHeartbeatMessage[] = [];
+  let receivedFrames: any[] = [];
   let latestServerClient: WebSocket | null = null;
 
   before(async () => {
@@ -23,6 +30,7 @@ describe('AgentClient', () => {
         latestServerClient = ws;
         ws.on('message', (raw) => {
           const msg = JSON.parse(raw.toString());
+          receivedFrames.push(msg);
           if (msg.type === 'agent.hello') {
             receivedHello = msg;
             // Send agent.connected
@@ -54,11 +62,11 @@ describe('AgentClient', () => {
     });
   });
 
-  after(() => {
-    if (latestServerClient) {
-      latestServerClient.close();
+  after(async () => {
+    for (const client of wss.clients) {
+      client.terminate();
     }
-    wss.close();
+    await new Promise<void>((resolve) => wss.close(() => resolve()));
   });
 
   test('connects and performs hello handshake successfully', async () => {
@@ -123,5 +131,150 @@ describe('AgentClient', () => {
     assert.equal(client.getState(), 'revoked');
 
     client.disconnect();
+  });
+
+  test('sends task reports and pages over the authenticated socket', async () => {
+    const client = new AgentClient({
+      wsUrl: `ws://127.0.0.1:${serverPort}`,
+      agentId: 'agt_tasks_003',
+      token: 'lux_agt_mock_token',
+      heartbeatIntervalMs: 60_000,
+      autoReconnect: false,
+    });
+
+    await client.connect();
+    receivedFrames = [];
+
+    const page: CrawlPageResult = {
+      taskId: 'task_socket_1',
+      attempt: 1,
+      sequence: 1,
+      url: 'https://example.test/',
+      depth: 0,
+      httpStatus: 200,
+      title: 'Example',
+      fingerprint: 'fp_1',
+      duplicateOf: null,
+      linksFound: 0,
+      transactions: 0,
+      durationMs: 12,
+      observedAt: 1_700_000_000_000,
+      error: null,
+      authRequired: false,
+    };
+
+    assert.equal(
+      client.sendTaskMessage({
+        type: 'task.progress',
+        version: '1.0',
+        agentId: 'agt_tasks_003',
+        taskId: 'task_socket_1',
+        leaseId: 'lease_1',
+        percent: 50,
+        timestamp: Date.now(),
+      }),
+      true,
+    );
+    assert.equal(client.sendTaskPage(page), true);
+
+    await new Promise((r) => setTimeout(r, 100));
+
+    assert.deepEqual(
+      receivedFrames
+        .filter((frame) => frame.type.startsWith('task.'))
+        .map((frame) => frame.type),
+      ['task.progress', 'task.page'],
+    );
+    assert.equal(receivedFrames[1]?.agentId, 'agt_tasks_003');
+    assert.equal(receivedFrames[1]?.page?.taskId, 'task_socket_1');
+
+    await client.disconnect();
+    assert.equal(
+      client.sendTaskMessage({
+        type: 'task.ack',
+        version: '1.0',
+        agentId: 'agt_tasks_003',
+        taskId: 'task_socket_1',
+        leaseId: 'lease_1',
+        timestamp: Date.now(),
+      }),
+      false,
+    );
+  });
+
+  test('dispatches task commands to the registered handler', async () => {
+    const client = new AgentClient({
+      wsUrl: `ws://127.0.0.1:${serverPort}`,
+      agentId: 'agt_tasks_004',
+      token: 'lux_agt_mock_token',
+      heartbeatIntervalMs: 60_000,
+      autoReconnect: false,
+    });
+
+    const received: AgentTaskServerMessage[] = [];
+    let resolveOffer: (message: AgentTaskOfferMessage) => void = () => {};
+    const offerReceived = new Promise<AgentTaskOfferMessage>((resolve) => {
+      resolveOffer = resolve;
+    });
+
+    client.setTaskMessageHandler((message) => {
+      received.push(message);
+      if (message.type === 'task.offer') resolveOffer(message);
+    });
+
+    await client.connect();
+
+    const offer: AgentTaskOfferMessage = {
+      type: 'task.offer',
+      version: '1.0',
+      agentId: 'agt_tasks_004',
+      task: {
+        id: 'task_socket_2',
+        workspaceId: 'ws_1',
+        createdBy: 'user_1',
+        jobType: 'TEST',
+        startUrl: 'https://example.test/',
+        name: null,
+        explorationStatus: 'INITIALIZING',
+        assignedAgentId: 'agt_tasks_004',
+        leaseId: 'lease_2',
+        leaseExpiresAt: Date.now() + 60_000,
+        attempts: 1,
+        acknowledgedAt: null,
+        startedAt: null,
+        completedAt: null,
+        error: null,
+        summary: null,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      } as unknown as AgentTaskOfferMessage['task'],
+      leaseId: 'lease_2',
+      leaseExpiresAt: Date.now() + 60_000,
+      attempt: 1,
+      timestamp: Date.now(),
+    };
+
+    latestServerClient?.send(JSON.stringify(offer));
+    latestServerClient?.send(
+      JSON.stringify({
+        type: 'task.cancel',
+        version: '1.0',
+        taskId: 'task_socket_2',
+        leaseId: 'lease_2',
+        reason: 'test cancel',
+        timestamp: Date.now(),
+      }),
+    );
+
+    await offerReceived;
+    await new Promise((r) => setTimeout(r, 50));
+
+    assert.deepEqual(
+      received.map((message) => message.type),
+      ['task.offer', 'task.cancel'],
+    );
+
+    client.setTaskMessageHandler(null);
+    await client.disconnect();
   });
 });

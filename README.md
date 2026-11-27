@@ -287,11 +287,17 @@ network capture through the same CDP engine the capture worker uses. A task is
 `COMPLETED` only when the crawl finished; a failed run is `FAILED` with the
 error recorded on the event.
 
-**Agent execution channel.** Commands and reports travel over Kafka, not over the
-heartbeat socket. The WebSocket at `/v1/agent/socket` is now only identity:
-hello, heartbeat, revocation. The gateway owns transport and identity; every
-lease decision stays in the task service, which re-validates every report
-against the leased row before applying it.
+**Agent execution channel.** Tasks travel over the authenticated agent socket by
+default. The WebSocket at `/v1/agent/socket` carries hello, heartbeat,
+revocation, and — for the socket transport — task offers, control frames,
+reports and page observations. The same agent token authenticates both, so a
+device needs no Kafka credentials, broker address or `.env` file. The API keeps
+Kafka internally for durability and for agents that opt into `--transport kafka`
+(`LUXRAY_TASK_TRANSPORT=kafka`).
+
+The gateway owns transport and identity; every lease decision stays in the task
+service, which re-validates every report against the leased row before applying
+it. The Kafka topics remain:
 
 | Topic | Direction | Key | Contents |
 | --- | --- | --- | --- |
@@ -303,14 +309,15 @@ against the leased row before applying it.
 Pages share the report topic on purpose. Both are keyed by `taskId`, so a
 task's pages and the completion that closes the same attempt land in one
 partition and keep their order: the control plane applies every page before the
-report. The mirror on `luxray.crawl.results` is a separate statement of fact,
-published after PostgreSQL accepted the row, so it can never announce an
-observation the control plane failed to persist.
+report. On the socket they share one ordered connection, so the same guarantee
+holds without a key. The mirror on `luxray.crawl.results` is a separate
+statement of fact, published after PostgreSQL accepted the row, so it can never
+announce an observation the control plane failed to persist.
 
-Every record is an envelope (`envelope: 1`, `kind`, `agentId`, `workspaceId`,
-`sentAt`, `payload`) so a consumer can reject a message delivered to the wrong
-topic instead of acting on it. The payload is the same frame the socket used to
-carry.
+Every Kafka record is an envelope (`envelope: 1`, `kind`, `agentId`,
+`workspaceId`, `sentAt`, `payload`) so a consumer can reject a message delivered
+to the wrong topic instead of acting on it. The payload is the same frame the
+socket carries.
 
 | Frame | Meaning |
 | --- | --- |
@@ -319,6 +326,7 @@ carry.
 | agent → server | `task.checkpoint` | Durable recovery point (≤256 KB) |
 | agent → server | `task.complete` / `task.fail` | Terminal report through the current lease |
 | agent → server | `task.renew` | Explicit extension for long silent phases |
+| agent → server | `task.page` | One observed page, streamed before the terminal report |
 | server → agent | `task.offer` | Full task and lease, on assignment or replay |
 | server → agent | `task.renewed` | New expiry after progress or explicit renewal |
 | server → agent | `task.cancel` / `task.pause` | Operator stopped the work; lease already cleared |
@@ -326,12 +334,13 @@ carry.
 
 An offer is durable twice over. Assignment stores the lease with
 `acknowledged_at` null, and the dispatcher re-offers unacknowledged, unexpired
-leases both when the agent reconnects and on demand; the agent's own consumer
+leases both when the agent reconnects and on demand. A Kafka agent's own consumer
 group (`luxray-agent-<agentId>`) also replays commands produced while it was
-offline. Acknowledged work is never re-offered, so a reconnect cannot start the
-same lease twice. Kafka is at-least-once, so the agent ignores a duplicate offer
-for a lease it already runs, and page results are keyed `(taskId, url)` so a
-redelivery cannot become a second row.
+offline; a socket agent receives the same replay over its reconnected
+connection. Acknowledged work is never re-offered, so a reconnect cannot start
+the same lease twice. Kafka is at-least-once, so the agent ignores a duplicate
+offer for a lease it already runs, and page results are keyed `(taskId, url)` so
+a redelivery cannot become a second row.
 
 A fenced agent — stale lease, cancelled or paused task — receives `task.nack`
 with `LEASE_CONFLICT` and must stop; an agent that merely lost its connection
@@ -403,11 +412,14 @@ specification distinguishes "still running" from "nothing was stored", and a
 failed or cancelled run shows the pages it managed to store without pretending
 it produced a report.
 
-Kafka is required. With no broker on `KAFKA_BROKERS` (default
-`127.0.0.1:9092`), the API refuses to start with `StreamUnavailableError`, and
-`explore`/`start` exit with the broker error instead of falling back to the
-socket. A task frame that still arrives over the WebSocket is answered with
-`WRONG_TRANSPORT` and not applied.
+The API requires Kafka; devices do not. With no broker on `KAFKA_BROKERS`
+(default `127.0.0.1:9092`), the API refuses to start with
+`StreamUnavailableError`. `explore` and `start` use the authenticated agent
+socket by default and run without any `KAFKA_*` variable. Passing
+`--transport kafka` (or `LUXRAY_TASK_TRANSPORT=kafka`) switches a device to the
+broker, and only then is a reachable broker required. Task frames arriving over
+the socket are applied by the dispatcher; a gateway without the tasks module
+answers with `TRANSPORT_UNAVAILABLE` instead of silently dropping them.
 
 Missing topics are created before anything subscribes (3 partitions,
 replication factor 1 by default; `KAFKA_TOPIC_PARTITIONS` and
@@ -490,8 +502,9 @@ unprivileged `node` user.
 
 Koyeb deployment settings, the two required ports, and every environment
 variable are documented in [docs/deployment-koyeb.md](docs/deployment-koyeb.md).
-PostgreSQL and Kafka are external dependencies; the API refuses to start without
-them.
+PostgreSQL and Kafka are external dependencies of the API; it refuses to start
+without them. Devices connect over the authenticated WebSocket and do not need
+Kafka credentials.
 
 ### Deploying the dashboard
 
@@ -512,9 +525,11 @@ the environment variables, and the CORS step are documented in
 ### Exploring from the terminal
 
 The shortest path to a real crawl. `explore` creates an `EXPLORATION` task
-through the agent API, connects to Kafka for this agent's commands, claims the
-lease it was just issued, and crawls. The API, Postgres and the Kafka broker must
-be running; the dashboard is only a viewer.
+through the agent API, receives the offer on its authenticated agent socket,
+claims the lease it was just issued, and crawls. The API and Postgres must be
+running; the dashboard is only a viewer. The device itself needs no Kafka
+configuration: the API keeps Kafka internally, and only
+`--transport kafka` makes an agent talk to a broker.
 
 The published CLI connects to hosted Luxray by default. To crawl against the
 local stack, either register locally once:
@@ -681,13 +696,14 @@ expire on its lease.
 pnpm --filter @luxray/agent-cli build
 LUXRAY_AGENT_ID=... LUXRAY_AGENT_TOKEN=... LUXRAY_WORKSPACE_ID=... \
 LUXRAY_WS_URL=ws://127.0.0.1:4001/v1/agent/socket \
-KAFKA_BROKERS=127.0.0.1:9092 \
   node packages/agent-cli/dist/bin/luxray-agent.js start
 ```
 
-`KAFKA_BROKERS` (comma-separated, default `127.0.0.1:9092`) points the agent at
-the broker; the start-up banner prints the broker it will use. The socket is used
-only for the hello handshake, heartbeats and revocation notices.
+The agent receives task commands on the same authenticated socket. No Kafka
+configuration is needed on the device; `--transport kafka` (or
+`LUXRAY_TASK_TRANSPORT=kafka`) opts into the broker transport, and only then is
+`KAFKA_BROKERS` (comma-separated, default `127.0.0.1:9092`) consulted. The
+start-up banner prints the selected transport.
 
 The agent connects, replays any pending offer, and executes `EXPLORATION` jobs
 with the server-issued lease as the only authority. Dashboard-assigned crawls run
@@ -701,6 +717,7 @@ flags:
 | `--max-exploration-ms <ms>` | 600000 | Local per-crawl limit for `EXPLORATION` |
 | `--progress-interval-ms <ms>` | 1000 | Minimum gap between progress frames |
 | `--lease-renew-ms <ms>` | one third of the lease | Explicit renewal interval |
+| `--transport <mode>` | `socket` | Task channel: authenticated socket or `kafka` |
 | `--out <dir>` | `~/.luxray/runs` | Artifact root for dashboard-assigned crawls |
 | `--headed` | off | Show the browser window while crawling |
 | `--test-steps <n>` | 5 | Steps in the M3 `TEST` job |

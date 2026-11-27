@@ -59,6 +59,62 @@ export interface TaskStreamOptions {
 }
 
 /**
+ * The transport contract shared by the Kafka stream and the agent socket.
+ *
+ * The executor only needs "send a report", "send a page" and "who receives
+ * commands", so both transports are interchangeable here. Implementations
+ * return false instead of throwing when the transport is not open: the
+ * executor already treats that as a transient gap and lets the lease expire.
+ */
+export interface TaskTransport {
+  readonly isConnected: boolean;
+  readonly publishedCount: number;
+  connect(): Promise<void>;
+  report(message: AgentTaskClientMessage): boolean;
+  publishPage(page: CrawlPageResult): boolean;
+  flush(): Promise<void>;
+  close(): Promise<void>;
+}
+
+/**
+ * Routes one command to the handlers the executor installed.
+ *
+ * Shared by both transports so a new command type cannot be wired into one
+ * path and forgotten in the other.
+ */
+export function dispatchTaskCommand(
+  handlers: TaskStreamHandlers,
+  payload: AgentTaskServerMessage,
+  logger: TaskStreamLogger,
+): void {
+  switch (payload.type) {
+    case 'task.offer':
+      handlers.onOffer(payload);
+      return;
+    case 'task.cancel':
+      handlers.onCancel(payload);
+      return;
+    case 'task.pause':
+      handlers.onPause(payload);
+      return;
+    case 'task.renewed':
+      handlers.onRenewed(payload);
+      return;
+    case 'task.nack':
+      handlers.onNack(payload);
+      return;
+    default: {
+      // A newer server may send a command this build does not know. Retrying
+      // it can never succeed, so it is logged and dropped. The durable task
+      // row is unaffected; the lease sweep is the backstop.
+      const unknown = payload as { type?: unknown };
+      logger.warn(`Ignoring an unknown task command: ${String(unknown.type)}.`);
+      return;
+    }
+  }
+}
+
+/**
  * The agent's side of the Kafka transport.
  *
  * Reports and page results leave through the publisher; commands arrive on a
@@ -67,7 +123,7 @@ export interface TaskStreamOptions {
  * reconnects, whereas the old socket could only replay what the control plane
  * remembered to resend.
  */
-export class TaskStream {
+export class TaskStream implements TaskTransport {
   private readonly publisher: StreamPublisher;
   private readonly subscriber: StreamSubscriber;
   private readonly handlers: TaskStreamHandlers;
@@ -231,31 +287,6 @@ export class TaskStream {
     }
 
     const payload = envelope.payload;
-    switch (payload.type) {
-      case 'task.offer':
-        this.handlers.onOffer(payload);
-        return;
-      case 'task.cancel':
-        this.handlers.onCancel(payload);
-        return;
-      case 'task.pause':
-        this.handlers.onPause(payload);
-        return;
-      case 'task.renewed':
-        this.handlers.onRenewed(payload);
-        return;
-      case 'task.nack':
-        this.handlers.onNack(payload);
-        return;
-      default: {
-        // A newer server may send a command this build does not know. Retrying
-        // it would block every later command on this agent's partition, and it
-        // can never succeed, so it is logged and dropped. The durable task row
-        // is unaffected; the lease sweep is the backstop.
-        const unknown = payload as { type?: unknown };
-        this.logger.warn(`Ignoring an unknown task command: ${String(unknown.type)}.`);
-        return;
-      }
-    }
+    dispatchTaskCommand(this.handlers, payload, this.logger);
   }
 }

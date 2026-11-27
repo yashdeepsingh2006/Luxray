@@ -189,10 +189,10 @@ describe('AgentsWebSocketServer', () => {
     client.close();
   });
 
-  it('nacks a task report sent over the socket instead of applying it', async () => {
-    // Task reports moved to Kafka. A frame arriving here must not be applied
-    // and must not be dropped silently: the sender gets a nack naming the
-    // transport, so a half-migrated agent cannot believe it reported success.
+  it('nacks a task report when no task handler is installed', async () => {
+    // A gateway without the tasks module must not accept work. The sender gets
+    // a nack naming the transport, so a half-configured server cannot look
+    // like a successful report.
     const reg = await register('Wrong Transport Device');
     const { client } = await connect(reg.agent.id, reg.token);
 
@@ -217,9 +217,95 @@ describe('AgentsWebSocketServer', () => {
       );
 
       const result = await nack;
-      expect(result.code).toBe('WRONG_TRANSPORT');
+      expect(result.code).toBe('TRANSPORT_UNAVAILABLE');
       expect(result.retryable).toBe(false);
       expect(result.taskId).toBe('task_1');
+    } finally {
+      client.close();
+    }
+  });
+
+  it('routes task frames to the installed handler with the authenticated identity', async () => {
+    const reg = await register('Task Frame Device');
+    const received: Array<{
+      agentId: string;
+      workspaceId: string;
+      message: { type: string };
+    }> = [];
+
+    wsServer.setTaskHandler(async (agent, message) => {
+      received.push({ agentId: agent.id, workspaceId: agent.workspaceId, message });
+    });
+
+    const { client } = await connect(reg.agent.id, reg.token);
+
+    try {
+      client.send(
+        JSON.stringify({
+          type: 'task.progress',
+          version: '1.0',
+          agentId: reg.agent.id,
+          taskId: 'task_route_1',
+          leaseId: 'lease_1',
+          percent: 42,
+          timestamp: Date.now(),
+        }),
+      );
+      client.send(
+        JSON.stringify({
+          type: 'task.page',
+          version: '1.0',
+          agentId: reg.agent.id,
+          page: { taskId: 'task_route_1', sequence: 1 },
+          timestamp: Date.now(),
+        }),
+      );
+
+      const deadline = Date.now() + 2_000;
+      while (received.length < 2 && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+
+      expect(received.map((entry) => entry.message.type)).toEqual([
+        'task.progress',
+        'task.page',
+      ]);
+      // Authority comes from the handshake, never from the frame's agentId.
+      expect(received[0]?.agentId).toBe(reg.agent.id);
+      expect(received[0]?.workspaceId).toBe('ws_1');
+    } finally {
+      wsServer.setTaskHandler(null);
+      client.close();
+    }
+  });
+
+  it('delivers task commands to a connected agent and reports absence otherwise', async () => {
+    const reg = await register('Command Device');
+    const cancel = {
+      type: 'task.cancel' as const,
+      version: '1.0' as const,
+      taskId: 'task_cmd_1',
+      leaseId: null,
+      reason: 'test',
+      timestamp: Date.now(),
+    };
+
+    expect(wsServer.sendTaskCommand(reg.agent.id, cancel)).toBe(false);
+
+    const { client } = await connect(reg.agent.id, reg.token);
+    try {
+      const received = new Promise<{ type: string; taskId: string }>((resolve) => {
+        client.on('message', (data) => {
+          const msg = JSON.parse(data.toString());
+          if (msg.type === 'task.cancel') resolve(msg);
+        });
+      });
+
+      expect(wsServer.sendTaskCommand(reg.agent.id, cancel)).toBe(true);
+      await expect(received).resolves.toMatchObject({
+        type: 'task.cancel',
+        taskId: 'task_cmd_1',
+      });
     } finally {
       client.close();
     }
