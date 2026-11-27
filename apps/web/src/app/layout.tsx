@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { ServiceStatusBanner } from "@/components/common/ServiceStatusBanner";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -22,6 +23,7 @@ export default function RootLayout({
   return (
     <html lang="en" className="h-full antialiased dark">
       <body className="min-h-full flex flex-col bg-[#050907] text-[#f4f4f5]">
+        <ServiceStatusBanner />
         {children}
       </body>
     </html>
