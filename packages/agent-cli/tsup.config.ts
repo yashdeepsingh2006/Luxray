@@ -25,5 +25,5 @@ export default defineConfig({
     '@luxray/shared',
     '@luxray/streaming',
   ],
-  external: ['ws', 'kafkajs', 'playwright'],
+  external: ['ws', 'playwright'],
 });

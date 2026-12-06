@@ -1,13 +1,15 @@
 /**
- * Topic names and partition keys.
+ * Topic names and record keys.
  *
  * One topic per direction rather than one per agent: a topic per agent is
- * unbounded topic creation on a broker that is supposed to be boring. Ordering
- * is preserved per key instead, which is all the protocol needs:
+ * unbounded topic creation on a broker that is supposed to be boring. The
+ * broker appends events to one log per topic, so every record is ordered
+ * globally; the key is still carried in the payload to identify the owning
+ * agent or task:
  *
- * - commands are keyed by agent, so one agent's offers arrive in order;
+ * - commands are keyed by agent, so one agent's offers stay grouped together;
  * - reports are keyed by task, so one task's pages, ack, progress and completion
- *   arrive in order even when several agents report concurrently;
+ *   can be associated when diagnosing an out-of-order report;
  * - results are keyed by task, for the same reason.
  */
 export const STREAM_TOPICS = {
@@ -16,9 +18,9 @@ export const STREAM_TOPICS = {
   /**
    * Agent to server: page observations and acks/progress/checkpoints/completion.
    *
-   * Pages share this topic with commands on purpose. Keyed by task, they land in
-   * one partition, so the control plane applies every page before the report
-   * that closes the same attempt. A `report` record always follows this order.
+   * Pages share this topic with reports on purpose. The broker keeps one log
+   * per topic, so the control plane applies every page before the report that
+   * closes the same attempt. A `report` record always follows this order.
    */
   reports: 'luxray.agent.reports',
   /** Server to subscribers: durable lifecycle events, mirrored for consumers. */
@@ -33,8 +35,8 @@ export type StreamTopic = (typeof STREAM_TOPICS)[keyof typeof STREAM_TOPICS];
  * Every stream topic, in the order a fresh broker should be given them.
  *
  * Consumers create topics explicitly before subscribing: subscribing to a topic
- * that does not exist yet makes metadata refresh race topic creation, and a
- * control plane must not fail to start on that transient.
+ * that does not exist yet would make the first poll fail, and a control plane
+ * must not fail to start on that transient.
  */
 export const STREAM_TOPIC_LIST: readonly StreamTopic[] = [
   STREAM_TOPICS.commands,

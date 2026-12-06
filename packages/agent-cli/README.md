@@ -53,19 +53,19 @@ registering against localhost keeps later commands local.
 
 By default the agent uses its authenticated WebSocket for task traffic. The same
 agent token that registers the device also carries task offers, reports and
-streamed pages, so a machine needs **no Kafka configuration** — no broker
+streamed pages, so a machine needs **no event-broker configuration** - no broker
 address, credentials, or `.env` file.
 
-Kafka is opt-in for deployments that already run a broker:
+The hosted event broker is opt-in for deployments that already have a key:
 
 | Flag | Environment variable | Purpose |
 |---|---|---|
 | `--transport socket` | `LUXRAY_TASK_TRANSPORT=socket` | Default; task traffic on the agent WebSocket |
-| `--transport kafka` | `LUXRAY_TASK_TRANSPORT=kafka` | Task traffic over Kafka (`KAFKA_*`) |
+| `--transport kafka` | `LUXRAY_TASK_TRANSPORT=kafka` | Task traffic over the event broker (`EVENT_BROKER_*`) |
 
-Only use `--transport kafka` when a broker is reachable from the device. The
-hosted API does not distribute broker credentials; it keeps Kafka internally as
-a durable transport and for older agents.
+Only use `--transport kafka` when the broker is reachable from the device. The
+hosted API does not distribute broker credentials; it keeps the event broker
+internally as a durable transport and for older agents.
 
 ---
 

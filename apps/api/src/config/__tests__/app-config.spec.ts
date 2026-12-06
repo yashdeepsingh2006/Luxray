@@ -1,12 +1,9 @@
 import { ConfigurationError, loadConfig } from '../app-config';
 
-import * as fs from 'node:fs';
-import * as os from 'node:os';
-import * as path from 'node:path';
-
 const baseEnv = {
   DATABASE_URL: 'postgres://user:pass@localhost:5433/luxray',
   JWT_SECRET: 'a'.repeat(48),
+  EVENT_BROKER_API_KEY: 'eb_live_test',
 } as NodeJS.ProcessEnv;
 
 describe('loadConfig', () => {
@@ -19,15 +16,21 @@ describe('loadConfig', () => {
   });
 
   it('requires DATABASE_URL', () => {
-    expect(() => loadConfig({ ...baseEnv, DATABASE_URL: '' })).toThrow(ConfigurationError);
+    expect(() => loadConfig({ ...baseEnv, DATABASE_URL: '' })).toThrow(
+      ConfigurationError,
+    );
   });
 
   it('requires a JWT secret with at least 32 bytes', () => {
-    expect(() => loadConfig({ ...baseEnv, JWT_SECRET: 'too-short' })).toThrow(/JWT_SECRET/);
+    expect(() => loadConfig({ ...baseEnv, JWT_SECRET: 'too-short' })).toThrow(
+      /JWT_SECRET/,
+    );
   });
 
   it('rejects identical HTTP and WS ports', () => {
-    expect(() => loadConfig({ ...baseEnv, PORT: '4001' })).toThrow(/must differ/);
+    expect(() => loadConfig({ ...baseEnv, PORT: '4001' })).toThrow(
+      /must differ/,
+    );
   });
 
   it('rejects wildcard CORS in production', () => {
@@ -41,7 +44,10 @@ describe('loadConfig', () => {
       ...baseEnv,
       CORS_ORIGINS: 'https://app.luxray.dev, https://staging.luxray.dev',
     });
-    expect(config.corsOrigins).toEqual(['https://app.luxray.dev', 'https://staging.luxray.dev']);
+    expect(config.corsOrigins).toEqual([
+      'https://app.luxray.dev',
+      'https://staging.luxray.dev',
+    ]);
   });
 
   it('enables registration outside production by default', () => {
@@ -52,8 +58,11 @@ describe('loadConfig', () => {
 
   it('disables registration in production unless explicitly enabled', () => {
     expect(
-      loadConfig({ ...baseEnv, NODE_ENV: 'production', CORS_ORIGINS: 'https://app.luxray.dev' })
-        .allowRegistration,
+      loadConfig({
+        ...baseEnv,
+        NODE_ENV: 'production',
+        CORS_ORIGINS: 'https://app.luxray.dev',
+      }).allowRegistration,
     ).toBe(false);
 
     expect(
@@ -67,22 +76,23 @@ describe('loadConfig', () => {
   });
 
   it('rejects a non-boolean ALLOW_REGISTRATION', () => {
-    expect(() => loadConfig({ ...baseEnv, ALLOW_REGISTRATION: 'sometimes' })).toThrow(
-      /ALLOW_REGISTRATION/,
-    );
+    expect(() =>
+      loadConfig({ ...baseEnv, ALLOW_REGISTRATION: 'sometimes' }),
+    ).toThrow(/ALLOW_REGISTRATION/);
   });
 
   it('defaults the task lease TTL to five minutes', () => {
     expect(loadConfig({ ...baseEnv }).taskLeaseTtlSeconds).toBe(300);
     expect(
-      loadConfig({ ...baseEnv, TASK_LEASE_TTL_SECONDS: '45' }).taskLeaseTtlSeconds,
+      loadConfig({ ...baseEnv, TASK_LEASE_TTL_SECONDS: '45' })
+        .taskLeaseTtlSeconds,
     ).toBe(45);
   });
 
   it('rejects a non-positive task lease TTL', () => {
-    expect(() => loadConfig({ ...baseEnv, TASK_LEASE_TTL_SECONDS: '0' })).toThrow(
-      /TASK_LEASE_TTL_SECONDS/,
-    );
+    expect(() =>
+      loadConfig({ ...baseEnv, TASK_LEASE_TTL_SECONDS: '0' }),
+    ).toThrow(/TASK_LEASE_TTL_SECONDS/);
   });
 
   it('normalizes the admin allow-list', () => {
@@ -106,7 +116,7 @@ describe('loadConfig', () => {
 
   it('reports every problem at once', () => {
     try {
-      loadConfig({} as NodeJS.ProcessEnv);
+      loadConfig({});
       throw new Error('expected failure');
     } catch (err) {
       const message = (err as Error).message;
@@ -116,73 +126,63 @@ describe('loadConfig', () => {
   });
 });
 
-describe('Kafka TLS configuration', () => {
-  const pem = '-----BEGIN CERTIFICATE-----\nMIIBfake\n-----END CERTIFICATE-----';
-  let cwd: string;
-
-  beforeEach(() => {
-    cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'luxray-config-'));
-  });
-
-  afterEach(() => {
-    fs.rmSync(cwd, { recursive: true, force: true });
-  });
-
+describe('Event broker configuration', () => {
   const remoteEnv = {
     ...baseEnv,
-    KAFKA_BROKERS: 'broker.example.com:9092',
+    EVENT_BROKER_URL: 'https://rust-event-broker.bot-keep.xyz',
   } as NodeJS.ProcessEnv;
 
-  it('trusts a CA supplied as a PEM string', () => {
-    const config = loadConfig({ ...remoteEnv, KAFKA_SSL_CA: pem }, cwd);
+  it('defaults to a local broker and the API client id', () => {
+    const config = loadConfig({ ...baseEnv });
 
-    expect(config.stream.ssl).toMatchObject({ rejectUnauthorized: true });
-    expect((config.stream.ssl as { ca: string[] }).ca).toContain(pem);
+    expect(config.stream.url).toBe('http://127.0.0.1:8080');
+    expect(config.stream.clientId).toBe('luxray-api');
+    expect(config.stream.pollIntervalMs).toBe(250);
+    expect(config.stream.pollBatchSize).toBe(100);
+    expect(config.stream.ackTimeoutMs).toBe(60_000);
   });
 
-  it('trusts a CA supplied as a file path', () => {
-    const caPath = path.join(cwd, 'aiven-ca.pem');
-    fs.writeFileSync(caPath, pem);
-
-    const config = loadConfig({ ...remoteEnv, KAFKA_SSL_CA: caPath }, cwd);
-
-    expect((config.stream.ssl as { ca: string[] }).ca).toContain(pem);
-  });
-
-  it('auto-detects ca.pem in the working directory', () => {
-    fs.writeFileSync(path.join(cwd, 'ca.pem'), pem);
-
-    const config = loadConfig(remoteEnv, cwd);
-
-    expect((config.stream.ssl as { ca: string[] }).ca).toContain(pem);
-  });
-
-  it('fails when an explicit CA path cannot be read', () => {
-    expect(() =>
-      loadConfig({ ...remoteEnv, KAFKA_SSL_CA: 'missing-ca.pem' }, cwd),
-    ).toThrow(/KAFKA_SSL_CA/);
-  });
-
-  it('keeps TLS off for a local broker even when a CA file exists', () => {
-    fs.writeFileSync(path.join(cwd, 'ca.pem'), pem);
-
-    const config = loadConfig({ ...baseEnv, KAFKA_BROKERS: '127.0.0.1:9092' }, cwd);
-
-    expect(config.stream.ssl).toBe(false);
-  });
-
-  it('reads topic partitions and replication factor', () => {
-    const config = loadConfig(
-      {
-        ...remoteEnv,
-        KAFKA_TOPIC_PARTITIONS: '6',
-        KAFKA_REPLICATION_FACTOR: '3',
-      },
-      cwd,
+  it('requires an API key', () => {
+    expect(() => loadConfig({ ...baseEnv, EVENT_BROKER_API_KEY: '' })).toThrow(
+      /EVENT_BROKER_API_KEY/,
     );
+  });
 
-    expect(config.stream.topicPartitions).toBe(6);
-    expect(config.stream.replicationFactor).toBe(3);
+  it('normalizes a trailing slash off the broker URL', () => {
+    const config = loadConfig({
+      ...remoteEnv,
+      EVENT_BROKER_URL: 'https://broker.example.com///',
+    });
+
+    expect(config.stream.url).toBe('https://broker.example.com');
+  });
+
+  it('rejects a broker URL that is not http(s)', () => {
+    expect(() =>
+      loadConfig({
+        ...remoteEnv,
+        EVENT_BROKER_URL: 'ftp://broker.example.com',
+      }),
+    ).toThrow(/EVENT_BROKER_URL/);
+  });
+
+  it('reads polling, retry and client settings', () => {
+    const config = loadConfig({
+      ...remoteEnv,
+      EVENT_BROKER_CLIENT_ID: 'luxray-api-prod',
+      EVENT_BROKER_TIMEOUT_MS: '2000',
+      EVENT_BROKER_RETRIES: '0',
+      EVENT_BROKER_POLL_INTERVAL_MS: '100',
+      EVENT_BROKER_POLL_BATCH: '25',
+      EVENT_BROKER_ACK_TIMEOUT_MS: '90000',
+    });
+
+    expect(config.stream.clientId).toBe('luxray-api-prod');
+    expect(config.stream.connectionTimeoutMs).toBe(2_000);
+    expect(config.stream.retryCount).toBe(0);
+    expect(config.stream.pollIntervalMs).toBe(100);
+    expect(config.stream.pollBatchSize).toBe(25);
+    expect(config.stream.ackTimeoutMs).toBe(90_000);
   });
 
   it('binds the gateway to all interfaces by default in production', () => {
@@ -199,9 +199,9 @@ describe('Kafka TLS configuration', () => {
     expect(loadConfig({ ...baseEnv }).wsHost).toBe('127.0.0.1');
   });
 
-  it('rejects a non-positive replication factor', () => {
+  it('rejects a non-positive polling setting', () => {
     expect(() =>
-      loadConfig({ ...remoteEnv, KAFKA_REPLICATION_FACTOR: '0' }, cwd),
-    ).toThrow(/KAFKA_REPLICATION_FACTOR/);
+      loadConfig({ ...remoteEnv, EVENT_BROKER_POLL_INTERVAL_MS: '0' }),
+    ).toThrow(/EVENT_BROKER_POLL_INTERVAL_MS/);
   });
 });

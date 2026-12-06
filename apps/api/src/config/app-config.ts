@@ -15,10 +15,6 @@
 // covered by their own tests.
 import type { StreamConfig } from '@luxray/streaming';
 
-import * as fs from 'node:fs';
-import * as path from 'node:path';
-import { rootCertificates } from 'node:tls';
-
 export interface JwtConfig {
   readonly secret: string;
   readonly ttlSeconds: number;
@@ -48,9 +44,9 @@ export interface AppConfig {
   /** How long an execution agent may hold a task lease without renewing it. */
   readonly taskLeaseTtlSeconds: number;
   /**
-   * Kafka transport. Required, not optional: task commands, agent reports and
-   * crawl results travel over it, so a control plane without a broker can
-   * accept work that no agent will ever see.
+   * Event-broker transport. Required, not optional: task commands, agent
+   * reports and crawl results travel over it, so a control plane without a
+   * broker can accept work that no agent will ever see.
    */
   readonly stream: StreamConfig;
   readonly isProduction: boolean;
@@ -76,7 +72,42 @@ function parsePositiveInt(
   if (value === undefined || value.trim() === '') return fallback;
   const parsed = Number(value);
   if (!Number.isInteger(parsed) || parsed <= 0 || parsed > 65535) {
-    errors.push(`${name} must be an integer between 1 and 65535 (received "${value}").`);
+    errors.push(
+      `${name} must be an integer between 1 and 65535 (received "${value}").`,
+    );
+    return fallback;
+  }
+  return parsed;
+}
+
+/** Timing/count settings are not ports, so they have no 16-bit ceiling. */
+function parsePositiveSetting(
+  value: string | undefined,
+  fallback: number,
+  name: string,
+  errors: string[],
+): number {
+  if (value === undefined || value.trim() === '') return fallback;
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed <= 0) {
+    errors.push(`${name} must be a positive integer (received "${value}").`);
+    return fallback;
+  }
+  return parsed;
+}
+
+function parseNonNegativeSetting(
+  value: string | undefined,
+  fallback: number,
+  name: string,
+  errors: string[],
+): number {
+  if (value === undefined || value.trim() === '') return fallback;
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < 0) {
+    errors.push(
+      `${name} must be a non-negative integer (received "${value}").`,
+    );
     return fallback;
   }
   return parsed;
@@ -92,7 +123,9 @@ function parseBoolean(
   const normalized = value.trim().toLowerCase();
   if (['1', 'true', 'yes', 'on'].includes(normalized)) return true;
   if (['0', 'false', 'no', 'off'].includes(normalized)) return false;
-  errors.push(`${name} must be one of true/false/1/0/yes/no (received "${value}").`);
+  errors.push(
+    `${name} must be one of true/false/1/0/yes/no (received "${value}").`,
+  );
   return fallback;
 }
 
@@ -138,10 +171,16 @@ export function isAdminEmail(
   return normalized.length > 0 && config.adminEmails.includes(normalized);
 }
 
-function parseOrigins(value: string | undefined, isProduction: boolean, errors: string[]): string[] {
+function parseOrigins(
+  value: string | undefined,
+  isProduction: boolean,
+  errors: string[],
+): string[] {
   if (!value || value.trim() === '') {
     if (isProduction) {
-      errors.push('CORS_ORIGINS is required in production. Wildcard origins are not permitted.');
+      errors.push(
+        'CORS_ORIGINS is required in production. Wildcard origins are not permitted.',
+      );
       return [];
     }
     return ['http://localhost:3000'];
@@ -166,11 +205,16 @@ function parseOrigins(value: string | undefined, isProduction: boolean, errors: 
  * Loads and validates configuration from an environment bag.
  * Throws {@link ConfigurationError} listing every problem found.
  */
-export function loadConfig(env: NodeJS.ProcessEnv = process.env, cwd: string = process.cwd()): AppConfig {
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const errors: string[] = [];
   const isProduction = env.NODE_ENV === 'production';
 
-  const httpPort = parsePositiveInt(env.HTTP_PORT ?? env.PORT, 4000, 'HTTP_PORT', errors);
+  const httpPort = parsePositiveInt(
+    env.HTTP_PORT ?? env.PORT,
+    4000,
+    'HTTP_PORT',
+    errors,
+  );
   const wsPort = parsePositiveInt(env.WS_PORT, 4001, 'WS_PORT', errors);
 
   if (httpPort === wsPort) {
@@ -210,7 +254,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, cwd: string = p
     errors,
   );
 
-  const jwtTtlSeconds = parsePositiveInt(env.JWT_TTL_SECONDS, 3600, 'JWT_TTL_SECONDS', errors);
+  const jwtTtlSeconds = parsePositiveInt(
+    env.JWT_TTL_SECONDS,
+    3600,
+    'JWT_TTL_SECONDS',
+    errors,
+  );
 
   // Closed by default in production: a self-hosted instance must opt in
   // explicitly rather than discovering that anyone can create an account.
@@ -237,10 +286,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, cwd: string = p
     errors,
   );
 
-  const stream = loadStreamConfig(env, errors, cwd);
+  const stream = loadStreamConfig(env, errors);
 
   if (errors.length > 0) {
-    throw new ConfigurationError(`Invalid configuration:\n  - ${errors.join('\n  - ')}`);
+    throw new ConfigurationError(
+      `Invalid configuration:\n  - ${errors.join('\n  - ')}`,
+    );
   }
 
   return Object.freeze({
@@ -278,128 +329,73 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, cwd: string = p
 function loadStreamConfig(
   env: NodeJS.ProcessEnv,
   errors: string[],
-  cwd: string,
 ): StreamConfig {
-  const rawBrokers = env.KAFKA_BROKERS ?? env.KAFKA_HOST ?? '127.0.0.1:9092';
-  const brokers = rawBrokers
-    .split(',')
-    .map((broker) => broker.trim())
-    .filter((broker) => broker.length > 0);
+  const rawUrl = (
+    env.EVENT_BROKER_URL ??
+    env.KAFKA_BROKER_URL ??
+    'http://127.0.0.1:8080'
+  ).trim();
 
-  if (brokers.length === 0) {
-    errors.push('KAFKA_BROKERS is set but lists no broker address.');
-  }
-
-  const saslUser = env.KAFKA_SASL_USERNAME ?? env.KAFKA_USER ?? env.KAFKA_USERNAME;
-  const saslPassword = env.KAFKA_SASL_PASSWORD ?? env.KAFKA_PASS ?? env.KAFKA_PASSWORD;
-  let sasl: StreamConfig['sasl'] = null;
-  if (saslUser && saslPassword) {
-    const mechanism = (env.KAFKA_SASL_MECHANISM ?? 'scram-sha-512').toLowerCase();
-    if (mechanism !== 'plain' && mechanism !== 'scram-sha-256' && mechanism !== 'scram-sha-512') {
+  let url = 'http://127.0.0.1:8080';
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       errors.push(
-        `KAFKA_SASL_MECHANISM must be plain, scram-sha-256 or scram-sha-512 (received "${mechanism}").`,
+        `EVENT_BROKER_URL must use http or https (received "${parsed.protocol}").`,
       );
     } else {
-      sasl = { mechanism: mechanism as any, username: saslUser, password: saslPassword };
+      url = parsed.toString().replace(/\/+$/, '');
     }
+  } catch {
+    errors.push(
+      `EVENT_BROKER_URL must be an absolute http(s) URL (received "${rawUrl}").`,
+    );
   }
 
-  // Resolve SSL: explicit setting, or auto-detect based on SASL/remote host.
-  let ssl: StreamConfig['ssl'] = false;
-  let sslEnabled = false;
-  if (env.KAFKA_SSL?.toLowerCase() === 'false') {
-    sslEnabled = false;
-  } else if (env.KAFKA_SSL?.toLowerCase() === 'true') {
-    sslEnabled = true;
-  } else {
-    const isRemote = brokers.some((b) => !b.startsWith('127.0.0.1') && !b.startsWith('localhost'));
-    sslEnabled = sasl !== null || isRemote;
-  }
-
-  if (sslEnabled) {
-    const ca = resolveKafkaCa(env, cwd, errors);
-    // Brokers such as Aiven present a certificate signed by their own CA. The
-    // system roots stay in the bundle so switching to a public-CA broker does
-    // not require another change.
-    ssl = ca === null ? true : { ca: [...rootCertificates, ca], rejectUnauthorized: true };
+  const apiKey = (env.EVENT_BROKER_API_KEY ?? env.KAFKA_API_KEY ?? '').trim();
+  if (apiKey.length === 0) {
+    errors.push(
+      'EVENT_BROKER_API_KEY is required for the event-broker transport. ' +
+        'Ask the operator for a client key and set it in the environment.',
+    );
   }
 
   return Object.freeze({
-    brokers: Object.freeze(
-      brokers.length > 0 ? brokers : ['127.0.0.1:9092'],
-    ) as readonly string[],
-    clientId: env.KAFKA_CLIENT_ID?.trim() || 'luxray-api',
-    ssl,
-    sasl: sasl === null ? null : Object.freeze(sasl),
-    connectionTimeoutMs: 5_000,
-    retryCount: 2,
-    topicPartitions: parsePositiveInt(
-      env.KAFKA_TOPIC_PARTITIONS,
-      3,
-      'KAFKA_TOPIC_PARTITIONS',
+    url,
+    apiKey,
+    clientId:
+      env.EVENT_BROKER_CLIENT_ID?.trim() ||
+      env.KAFKA_CLIENT_ID?.trim() ||
+      'luxray-api',
+    connectionTimeoutMs: parsePositiveSetting(
+      env.EVENT_BROKER_TIMEOUT_MS,
+      5_000,
+      'EVENT_BROKER_TIMEOUT_MS',
       errors,
     ),
-    replicationFactor: parsePositiveInt(
-      env.KAFKA_REPLICATION_FACTOR,
-      1,
-      'KAFKA_REPLICATION_FACTOR',
+    retryCount: parseNonNegativeSetting(
+      env.EVENT_BROKER_RETRIES,
+      2,
+      'EVENT_BROKER_RETRIES',
+      errors,
+    ),
+    pollIntervalMs: parsePositiveSetting(
+      env.EVENT_BROKER_POLL_INTERVAL_MS,
+      250,
+      'EVENT_BROKER_POLL_INTERVAL_MS',
+      errors,
+    ),
+    pollBatchSize: parsePositiveSetting(
+      env.EVENT_BROKER_POLL_BATCH,
+      100,
+      'EVENT_BROKER_POLL_BATCH',
+      errors,
+    ),
+    ackTimeoutMs: parsePositiveSetting(
+      env.EVENT_BROKER_ACK_TIMEOUT_MS,
+      60_000,
+      'EVENT_BROKER_ACK_TIMEOUT_MS',
       errors,
     ),
   });
-}
-
-/** CA file names auto-detected next to the process or at the repository root. */
-const KAFKA_CA_FILE_NAMES = [
-  'ca.pem',
-  'ca.crt',
-  'cl.pem',
-  'cl.crt',
-  'certificate.pem',
-  'certificate.crt',
-] as const;
-
-function readCaFile(filePath: string): string | null {
-  try {
-    return fs.readFileSync(filePath, 'utf8');
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Resolves the broker CA bundle.
- *
- * `KAFKA_SSL_CA` may contain the PEM itself or point at a file. When it is
- * unset, common CA file names are picked up from the working directory and the
- * repository root, matching the agent's behaviour. Returning null means "use
- * the system roots only", which is correct for public-CA brokers.
- */
-function resolveKafkaCa(
-  env: NodeJS.ProcessEnv,
-  cwd: string,
-  errors: string[],
-): string | null {
-  const explicit = env.KAFKA_SSL_CA?.trim();
-  if (explicit) {
-    if (explicit.includes('BEGIN CERTIFICATE')) return explicit;
-
-    const filePath = path.resolve(cwd, explicit);
-    const contents = readCaFile(filePath);
-    if (contents === null) {
-      errors.push(
-        `KAFKA_SSL_CA points to "${explicit}", but that file could not be read.`,
-      );
-      return null;
-    }
-    return contents;
-  }
-
-  for (const directory of [cwd, path.resolve(cwd, '..', '..')]) {
-    for (const name of KAFKA_CA_FILE_NAMES) {
-      const contents = readCaFile(path.join(directory, name));
-      if (contents !== null) return contents;
-    }
-  }
-
-  return null;
 }

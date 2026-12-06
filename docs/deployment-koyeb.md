@@ -11,11 +11,12 @@ The API has three hard runtime dependencies:
 | Dependency | Why | Local default |
 | --- | --- | --- |
 | PostgreSQL | Identity, agents, tasks, migrations | `localhost:5433` via `docker-compose.yml` |
-| Kafka | Task commands, reports, crawl results | `localhost:9092` via `docker-compose.yml` |
+| Event broker | Task commands, reports, crawl results | `EVENT_BROKER_URL` (hosted service, see `docs/kafka`) |
 | `JWT_SECRET` | Signs dashboard sessions | none — startup fails without it |
 
-Kafka is not optional. The API refuses to start when the broker is unreachable
-instead of accepting tasks that no agent can receive.
+The event broker is not optional. The API refuses to start when the broker is
+unreachable or the key is rejected, instead of accepting tasks that no agent can
+receive.
 
 ## 1. Prepare the backing services
 
@@ -30,14 +31,17 @@ separate migration job is required.
   is safe behind transaction-mode poolers.
 - Keep `?sslmode=require` when the provider requires TLS.
 
-### Kafka
+### Event broker
 
-Use a managed Kafka broker with SASL over TLS (Aiven, Redpanda Cloud, Upstash,
-Confluent Cloud, …). The API creates its topics at startup when they are
-missing. On a single-node broker set `KAFKA_REPLICATION_FACTOR=1`; on a
-multi-node cluster use `2` or `3` if your provider requires it.
+Use the hosted Rust Event Broker at `https://rust-event-broker.bot-keep.xyz`, or
+a self-hosted instance. Ask the operator for a client API key with `publish` and
+`consume` permissions on all four Luxray topics. The API creates the topics at
+startup when they are missing.
 
-The API and every execution agent must point at the **same** broker.
+The API and every execution agent that opts into `--transport kafka` must point
+at the **same** broker and use a key that can see the same consumer groups.
+Consumer groups are isolated per key, so do not split one deployment across
+different keys.
 
 ## 2. Configure the Koyeb service
 
@@ -52,7 +56,7 @@ Create a **Web** service from the GitHub repository and choose the
 | Work directory | `/` — **clear the `/apps/api` override** |
 | Dockerfile location | `Dockerfile` |
 | Instance type | Free (or larger) |
-| Region | Pick the region closest to PostgreSQL and Kafka |
+| Region | Pick the region closest to PostgreSQL and the event broker |
 
 > The `/apps/api` work directory in the deployment form hides the workspace
 > root, `pnpm-lock.yaml`, `packages/shared` and `packages/streaming`, so the
@@ -94,15 +98,12 @@ marked “secret” should be stored as Koyeb secrets, not plaintext.
 | `JWT_TTL_SECONDS` | `3600` |
 | `JWT_ISSUER` | `luxray-api` |
 | `JWT_AUDIENCE` | `luxray-dashboard` |
-| `KAFKA_BROKERS` | `host:port` (comma-separated for multiple brokers) |
-| `KAFKA_SSL` | `true` |
-| `KAFKA_SSL_CA` | Optional. PEM contents or a file path for a broker with a private CA. The image includes the repository's `ca.pem` (Aiven), which is auto-detected from `/app`. |
-| `KAFKA_SASL_MECHANISM` | `scram-sha-512` (Aiven default; use `scram-sha-256` if your user was created for it) |
-| `KAFKA_SASL_USERNAME` | broker username (secret) |
-| `KAFKA_SASL_PASSWORD` | broker password (secret) |
-| `KAFKA_CLIENT_ID` | `luxray-api` |
-| `KAFKA_TOPIC_PARTITIONS` | `3` (default; only affects newly created topics) |
-| `KAFKA_REPLICATION_FACTOR` | `1` for a single-node broker, higher for a cluster |
+| `EVENT_BROKER_URL` | `https://rust-event-broker.bot-keep.xyz` |
+| `EVENT_BROKER_API_KEY` | client key with `publish` and `consume` on the Luxray topics (secret) |
+| `EVENT_BROKER_CLIENT_ID` | `luxray-api` (use a distinct value per API instance) |
+| `EVENT_BROKER_POLL_INTERVAL_MS` | `250` (optional) |
+| `EVENT_BROKER_POLL_BATCH` | `100` (optional) |
+| `EVENT_BROKER_ACK_TIMEOUT_MS` | `60000` (optional) |
 | `ALLOW_REGISTRATION` | `true` for the first signup, then `false` if you want a closed instance |
 | `REGISTRATION_LIMIT_PER_HOUR` | `10` |
 | `ADMIN_EMAILS` | comma-separated platform administrator addresses |
@@ -160,10 +161,11 @@ inlined at build time. Add the dashboard origin to `CORS_ORIGINS` on the API.
 LUXRAY_WS_URL=wss://<service>.koyeb.app/v1/agent/socket
 ```
 
-No Kafka settings are needed on the device: task offers, reports and crawl pages
-travel over the authenticated socket. The API still needs Kafka (above) for its
-internal event bridge and for agents that opt into `--transport kafka`; those
-devices use the same `KAFKA_*` values the API does.
+No event-broker settings are needed on the device: task offers, reports and
+crawl pages travel over the authenticated socket. The API still needs the event
+broker (above) for its internal stream bridge and for agents that opt into
+`--transport kafka`; those devices use the same `EVENT_BROKER_*` values the API
+does.
 
 ## Troubleshooting
 
@@ -172,7 +174,7 @@ devices use the same `KAFKA_*` values the API does.
 | Build fails with `ERR_PNPM_WORKSPACE_PKG_NOT_FOUND` or missing `pnpm-lock.yaml` | Work directory is `/apps/api`; clear it and build from the repository root. |
 | `JWT_SECRET must be at least 32 bytes` | Generate one with `openssl rand -base64 48` and store it as a secret. |
 | `CORS_ORIGINS is required in production` | Set the dashboard origin explicitly; `*` is refused. |
-| Startup hangs or exits with a Kafka error | `KAFKA_BROKERS`, TLS or SASL settings are wrong, or the broker is unreachable from Koyeb. |
+| Startup exits with a stream error | `EVENT_BROKER_URL` is wrong, `EVENT_BROKER_API_KEY` is missing/revoked, the key lacks topic permissions, or the broker is unreachable from Koyeb. |
 | `Database migration failed` | `DATABASE_URL` is wrong, the database is suspended, or TLS is required but missing. |
 | Dashboard calls fail with CORS errors | `CORS_ORIGINS` does not include the exact dashboard origin (scheme + host, no trailing slash). |
 | Agents cannot connect | Port `4001` is not exposed, its route is not `/v1/agent/socket`, `WS_PATH` is not `/`, or `WS_HOST` is still `127.0.0.1`. |

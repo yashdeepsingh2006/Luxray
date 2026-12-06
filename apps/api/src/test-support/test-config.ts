@@ -18,12 +18,14 @@ export function testJwtConfig(overrides: Partial<JwtConfig> = {}): JwtConfig {
  */
 export function testStreamConfig(): AppConfig['stream'] {
   return {
-    brokers: ['127.0.0.1:9092'],
+    url: 'http://127.0.0.1:8080',
+    apiKey: 'eb_live_test',
     clientId: 'luxray-api-test',
-    ssl: false,
-    sasl: null,
     connectionTimeoutMs: 1_000,
     retryCount: 1,
+    pollIntervalMs: 250,
+    pollBatchSize: 100,
+    ackTimeoutMs: 60_000,
   };
 }
 

@@ -28,9 +28,7 @@ RUN pnpm install --frozen-lockfile --filter "@luxray/api..."
 
 # Build shared -> streaming -> api in dependency order.
 FROM deps AS build
-# ca.pem is the broker CA already used by the agent (Aiven); the API
-# auto-detects it at startup. Override with KAFKA_SSL_CA for another broker.
-COPY tsconfig.base.json ca.pem ./
+COPY tsconfig.base.json ./
 COPY packages/shared packages/shared
 COPY packages/streaming packages/streaming
 COPY apps/api apps/api

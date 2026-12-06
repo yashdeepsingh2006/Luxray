@@ -56,7 +56,7 @@ Do not add a trailing slash. The dashboard builds URLs as
 `${NEXT_PUBLIC_API_URL}/v1/...`, so a trailing slash produces `//v1/...`.
 
 This value is public by design — it ends up in the browser bundle. Never put
-`JWT_SECRET`, database credentials, or Kafka credentials in a `NEXT_PUBLIC_*`
+`JWT_SECRET`, database credentials, or event-broker credentials in a `NEXT_PUBLIC_*`
 variable.
 
 ## 3. Deploy

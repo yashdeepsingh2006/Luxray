@@ -1,146 +1,98 @@
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
-import { join } from 'node:path';
-import type { ConnectionOptions } from 'node:tls';
 import { StreamUnavailableError } from './errors.js';
 
-export interface StreamSaslConfig {
-  readonly mechanism: 'plain' | 'scram-sha-256' | 'scram-sha-512';
-  readonly username: string;
-  readonly password: string;
-}
-
+/**
+ * Connection settings for the Luxray event broker.
+ *
+ * The broker speaks HTTP: events are published with `POST /v1/topics/{topic}/events`
+ * and consumed through pull-based consumer groups. The API key is sent as a
+ * bearer header on every request and is never placed in a URL.
+ */
 export interface StreamConfig {
-  readonly brokers: readonly string[];
+  /** Broker base URL, normalized without a trailing slash. */
+  readonly url: string;
+  /** Client API key (`eb_live_...`). */
+  readonly apiKey: string;
+  /** Identifies this process in published metadata and consumer IDs. */
   readonly clientId: string;
-  readonly ssl: boolean | ConnectionOptions;
-  readonly sasl: StreamSaslConfig | null;
-  /** How long a broker connection may take before it counts as unavailable. */
+  /** How long one HTTP request may take before it counts as unavailable. */
   readonly connectionTimeoutMs: number;
-  /** Retries per connect attempt; kept small so a missing broker fails fast. */
+  /** Retries for transient broker failures (network errors and 5xx). */
   readonly retryCount: number;
-  /** Partitions used when a stream topic has to be created. Default 3. */
-  readonly topicPartitions?: number;
-  /** Replication factor used when a stream topic has to be created. Default 1. */
-  readonly replicationFactor?: number;
+  /** Delay between empty consumer-group polls. */
+  readonly pollIntervalMs: number;
+  /** Maximum events requested from one poll. The broker may cap it lower. */
+  readonly pollBatchSize: number;
+  /** Lease duration for events handed to a consumer group member. */
+  readonly ackTimeoutMs: number;
 }
 
-const DEFAULT_BROKERS = '127.0.0.1:9092';
+const DEFAULT_URL = 'http://127.0.0.1:8080';
 
-function findRootCert(): string | undefined {
+/** Parses and normalizes the broker base URL, naming the variable on failure. */
+export function normalizeBrokerUrl(raw: string, name = 'EVENT_BROKER_URL'): string {
+  let parsed: URL;
   try {
-    const cwd = process.cwd();
-    const commonNames = [
-      'cl.pem',
-      'cl.cert',
-      'cl.crt',
-      'ca.pem',
-      'ca.cert',
-      'ca.crt',
-      'certificate.pem',
-      'certificate.crt',
-    ];
-    for (const name of commonNames) {
-      const fullPath = join(cwd, name);
-      if (existsSync(fullPath)) {
-        return readFileSync(fullPath, 'utf-8');
-      }
-    }
-    const files = readdirSync(cwd);
-    for (const file of files) {
-      const lower = file.toLowerCase();
-      if (
-        (lower.includes('cl') || lower.includes('ca') || lower.includes('cert')) &&
-        (lower.endsWith('.pem') || lower.endsWith('.crt') || lower.endsWith('.cert'))
-      ) {
-        return readFileSync(join(cwd, file), 'utf-8');
-      }
-    }
+    parsed = new URL(raw);
   } catch {
-    // Ignore filesystem read errors
+    throw new Error(`${name} must be an absolute http(s) URL (got "${raw}").`);
   }
-  return undefined;
-}
-
-function resolveSsl(
-  env: NodeJS.ProcessEnv,
-  brokers: readonly string[],
-  hasSasl: boolean,
-): boolean | ConnectionOptions {
-  if (env['KAFKA_SSL']?.toLowerCase() === 'false') {
-    return false;
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`${name} must use http or https (got "${parsed.protocol}").`);
   }
-
-  const cert = findRootCert();
-  const explicitSsl = env['KAFKA_SSL']?.toLowerCase() === 'true';
-  const isRemote = brokers.some(
-    (b) => !b.startsWith('127.0.0.1') && !b.startsWith('localhost'),
-  );
-
-  const shouldEnable = explicitSsl || hasSasl || !!cert || isRemote;
-  if (!shouldEnable) {
-    return false;
-  }
-
-  if (cert) {
-    return {
-      ca: [cert],
-      rejectUnauthorized: true,
-    };
-  }
-
-  return true;
+  return parsed.toString().replace(/\/+$/, '');
 }
 
 export function streamConfigFromEnv(
   env: NodeJS.ProcessEnv = process.env,
   overrides: Partial<StreamConfig> = {},
 ): StreamConfig {
-  const rawBrokers = env['KAFKA_BROKERS'] ?? env['KAFKA_HOST'] ?? DEFAULT_BROKERS;
-  const brokers = rawBrokers
-    .split(',')
-    .map((broker) => broker.trim())
-    .filter((broker) => broker.length > 0);
+  const rawUrl = (env['EVENT_BROKER_URL'] ?? env['KAFKA_BROKER_URL'] ?? DEFAULT_URL).trim();
+  const url = normalizeBrokerUrl(rawUrl);
 
-  if (brokers.length === 0) {
-    throw new Error('KAFKA_BROKERS is set but lists no broker address.');
+  const apiKey = (
+    env['EVENT_BROKER_API_KEY'] ??
+    env['KAFKA_API_KEY'] ??
+    ''
+  ).trim();
+  if (apiKey.length === 0) {
+    throw new Error(
+      'EVENT_BROKER_API_KEY is required for the event-broker transport. ' +
+        'Ask the operator for a client key and set it in the environment.',
+    );
   }
 
-  const sasl = saslFromEnv(env);
-  const ssl = overrides.ssl !== undefined ? overrides.ssl : resolveSsl(env, brokers, sasl !== null);
-
   const merged: StreamConfig = {
-    brokers,
-    clientId: env['KAFKA_CLIENT_ID'] ?? 'luxray',
-    ssl,
-    sasl,
-    connectionTimeoutMs: 5_000,
-    retryCount: 2,
-    topicPartitions: positiveInt(env['KAFKA_TOPIC_PARTITIONS'], 3, 'KAFKA_TOPIC_PARTITIONS'),
-    replicationFactor: positiveInt(
-      env['KAFKA_REPLICATION_FACTOR'],
-      1,
-      'KAFKA_REPLICATION_FACTOR',
+    url,
+    apiKey,
+    clientId:
+      env['EVENT_BROKER_CLIENT_ID']?.trim() ||
+      env['KAFKA_CLIENT_ID']?.trim() ||
+      'luxray',
+    connectionTimeoutMs: positiveInt(
+      env['EVENT_BROKER_TIMEOUT_MS'],
+      5_000,
+      'EVENT_BROKER_TIMEOUT_MS',
+    ),
+    retryCount: nonNegativeInt(env['EVENT_BROKER_RETRIES'], 2, 'EVENT_BROKER_RETRIES'),
+    pollIntervalMs: positiveInt(
+      env['EVENT_BROKER_POLL_INTERVAL_MS'],
+      250,
+      'EVENT_BROKER_POLL_INTERVAL_MS',
+    ),
+    pollBatchSize: positiveInt(
+      env['EVENT_BROKER_POLL_BATCH'],
+      100,
+      'EVENT_BROKER_POLL_BATCH',
+    ),
+    ackTimeoutMs: positiveInt(
+      env['EVENT_BROKER_ACK_TIMEOUT_MS'],
+      60_000,
+      'EVENT_BROKER_ACK_TIMEOUT_MS',
     ),
     ...overrides,
   };
 
-  // A retry count of zero is rejected by kafkajs whenever the producer is
-  // idempotent, which it always is here.
-  return { ...merged, retryCount: Math.max(1, merged.retryCount) };
-}
-
-function saslFromEnv(env: NodeJS.ProcessEnv): StreamSaslConfig | null {
-  const username = env['KAFKA_SASL_USERNAME'] ?? env['KAFKA_USER'] ?? env['KAFKA_USERNAME'];
-  const password = env['KAFKA_SASL_PASSWORD'] ?? env['KAFKA_PASS'] ?? env['KAFKA_PASSWORD'];
-  if (!username || !password) return null;
-
-  const raw = (env['KAFKA_SASL_MECHANISM'] ?? 'scram-sha-512').toLowerCase();
-  if (raw !== 'plain' && raw !== 'scram-sha-256' && raw !== 'scram-sha-512') {
-    throw new Error(
-      `KAFKA_SASL_MECHANISM must be plain, scram-sha-256 or scram-sha-512 (got ${raw}).`,
-    );
-  }
-  return { mechanism: raw, username, password };
+  return merged;
 }
 
 /** Parses a positive integer setting, naming the variable in the error. */
@@ -153,13 +105,24 @@ function positiveInt(raw: string | undefined, fallback: number, name: string): n
   return value;
 }
 
+/** Retries may be zero: tests use that to prove startup fails fast. */
+function nonNegativeInt(raw: string | undefined, fallback: number, name: string): number {
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 0) {
+    throw new Error(`${name} must be a non-negative integer (got "${raw}").`);
+  }
+  return value;
+}
+
 /** One error message for both processes, naming the thing to fix. */
 export function unavailableError(config: StreamConfig, cause: unknown): StreamUnavailableError {
   const detail = cause instanceof Error ? cause.message : String(cause);
   return new StreamUnavailableError(
-    `Kafka is not reachable at ${config.brokers.join(', ')} (${detail}). ` +
-      'Start it with `docker compose up -d kafka`, or point KAFKA_BROKERS at a broker.',
-    config.brokers,
+    `The event broker is not reachable at ${config.url} (${detail}). ` +
+      'Check EVENT_BROKER_URL and EVENT_BROKER_API_KEY, or ask the operator ' +
+      'whether the broker is running.',
+    [config.url],
     cause,
   );
 }

@@ -2,7 +2,7 @@
   "name": "@luxray/streaming",
   "version": "0.1.0",
   "private": true,
-  "description": "Kafka transport and event streams for Luxray task dispatch, reports and crawl results",
+  "description": "Event-broker transport and streams for Luxray task dispatch, reports and crawl results",
   "type": "module",
   "main": "./dist-cjs/index.js",
   "types": "./dist/index.d.ts",
@@ -20,8 +20,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@luxray/shared": "workspace:*",
-    "kafkajs": "^2.2.4"
+    "@luxray/shared": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "^22.13.0",

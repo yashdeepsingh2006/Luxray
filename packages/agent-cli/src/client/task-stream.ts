@@ -10,8 +10,8 @@ import type {
   StreamEnvelope,
 } from '@luxray/shared';
 import {
-  KafkaPublisher,
-  KafkaSubscriber,
+  BrokerPublisher,
+  BrokerSubscriber,
   STREAM_TOPICS,
   agentConsumerGroup,
   decodeEnvelope,
@@ -34,8 +34,8 @@ export interface TaskStreamLogger {
  * Receives the commands addressed to this agent.
  *
  * Handlers are synchronous by design: the executor's decisions (ack, run, stop)
- * are decisions about local state, and a Kafka handler that awaits a long job
- * would stall the partition behind it.
+ * are decisions about local state, and a broker handler that awaits a long job
+ * would stall the group behind it.
  */
 export interface TaskStreamHandlers {
   readonly onOffer: (message: AgentTaskOfferMessage) => void;
@@ -59,7 +59,7 @@ export interface TaskStreamOptions {
 }
 
 /**
- * The transport contract shared by the Kafka stream and the agent socket.
+ * The transport contract shared by the event-broker stream and the agent socket.
  *
  * The executor only needs "send a report", "send a page" and "who receives
  * commands", so both transports are interchangeable here. Implementations
@@ -115,7 +115,7 @@ export function dispatchTaskCommand(
 }
 
 /**
- * The agent's side of the Kafka transport.
+ * The agent's side of the event-broker transport.
  *
  * Reports and page results leave through the publisher; commands arrive on a
  * consumer group private to this agent. The group is what makes an offer
@@ -133,10 +133,10 @@ export class TaskStream implements TaskTransport {
 
   constructor(private readonly options: TaskStreamOptions) {
     this.publisher =
-      options.publisher ?? new KafkaPublisher(options.config, options.logger);
+      options.publisher ?? new BrokerPublisher(options.config, options.logger);
     this.subscriber =
       options.subscriber ??
-      new KafkaSubscriber(options.config, agentConsumerGroup(options.agentId), {
+      new BrokerSubscriber(options.config, agentConsumerGroup(options.agentId), {
         fromBeginning: true,
         logger: options.logger,
       });
@@ -179,7 +179,7 @@ export class TaskStream implements TaskTransport {
     try {
       await this.publisher.connect();
       // A fresh broker has no topics; creating them before subscribing avoids
-      // the metadata race that would otherwise look like an unavailable broker.
+      // a failed first poll that would otherwise look like an unavailable broker.
       await this.prepareTopics(this.options.config);
       await this.subscriber.subscribe([STREAM_TOPICS.commands], (message) =>
         this.receive(message),
@@ -227,8 +227,8 @@ export class TaskStream implements TaskTransport {
   /**
    * Streams one observed page while the crawl is still running.
    *
-   * Pages share the topic with reports and are keyed by task, so the completion
-   * that follows them lands in the same partition and can never overtake them.
+   * Pages share the topic with reports and are published in order, so the
+   * completion that follows them can never overtake them.
    */
   public publishPage(page: CrawlPageResult): boolean {
     if (!this.connected) return false;

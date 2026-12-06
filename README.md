@@ -291,13 +291,13 @@ error recorded on the event.
 default. The WebSocket at `/v1/agent/socket` carries hello, heartbeat,
 revocation, and — for the socket transport — task offers, control frames,
 reports and page observations. The same agent token authenticates both, so a
-device needs no Kafka credentials, broker address or `.env` file. The API keeps
-Kafka internally for durability and for agents that opt into `--transport kafka`
-(`LUXRAY_TASK_TRANSPORT=kafka`).
+device needs no event-broker credentials, broker address or `.env` file. The
+API keeps the event broker internally for durability and for agents that opt
+into `--transport kafka` (`LUXRAY_TASK_TRANSPORT=kafka`).
 
 The gateway owns transport and identity; every lease decision stays in the task
 service, which re-validates every report against the leased row before applying
-it. The Kafka topics remain:
+it. The stream topics remain:
 
 | Topic | Direction | Key | Contents |
 | --- | --- | --- | --- |
@@ -306,15 +306,16 @@ it. The Kafka topics remain:
 | `luxray.crawl.results` | server → subscribers | `taskId` | Mirror of each page observation, published only after it is stored |
 | `luxray.tasks.events` | server → subscribers | `taskId` | Mirror of the durable lifecycle log |
 
-Pages share the report topic on purpose. Both are keyed by `taskId`, so a
-task's pages and the completion that closes the same attempt land in one
-partition and keep their order: the control plane applies every page before the
-report. On the socket they share one ordered connection, so the same guarantee
-holds without a key. The mirror on `luxray.crawl.results` is a separate
-statement of fact, published after PostgreSQL accepted the row, so it can never
-announce an observation the control plane failed to persist.
+Pages share the report topic on purpose. Both are keyed by `taskId`, and the
+broker appends each topic as one ordered log, so a task's pages and the
+completion that closes the same attempt keep their order: the control plane
+applies every page before the report. On the socket they share one ordered
+connection, so the same guarantee holds without a key. The mirror on
+`luxray.crawl.results` is a separate statement of fact, published after
+PostgreSQL accepted the row, so it can never announce an observation the control
+plane failed to persist.
 
-Every Kafka record is an envelope (`envelope: 1`, `kind`, `agentId`,
+Every stream record is an envelope (`envelope: 1`, `kind`, `agentId`,
 `workspaceId`, `sentAt`, `payload`) so a consumer can reject a message delivered
 to the wrong topic instead of acting on it. The payload is the same frame the
 socket carries.
@@ -334,13 +335,13 @@ socket carries.
 
 An offer is durable twice over. Assignment stores the lease with
 `acknowledged_at` null, and the dispatcher re-offers unacknowledged, unexpired
-leases both when the agent reconnects and on demand. A Kafka agent's own consumer
-group (`luxray-agent-<agentId>`) also replays commands produced while it was
-offline; a socket agent receives the same replay over its reconnected
-connection. Acknowledged work is never re-offered, so a reconnect cannot start
-the same lease twice. Kafka is at-least-once, so the agent ignores a duplicate
-offer for a lease it already runs, and page results are keyed `(taskId, url)` so
-a redelivery cannot become a second row.
+leases both when the agent reconnects and on demand. A broker-transport agent's
+own consumer group (`luxray-agent-<agentId>`) also replays commands produced
+while it was offline; a socket agent receives the same replay over its
+reconnected connection. Acknowledged work is never re-offered, so a reconnect
+cannot start the same lease twice. The event broker delivers at least once, so
+the agent ignores a duplicate offer for a lease it already runs, and page
+results are keyed `(taskId, url)` so a redelivery cannot become a second row.
 
 A fenced agent — stale lease, cancelled or paused task — receives `task.nack`
 with `LEASE_CONFLICT` and must stop; an agent that merely lost its connection
@@ -362,8 +363,8 @@ The report is written in the same transaction as the `COMPLETED` transition, so
 a task cannot be completed without its report and a report cannot exist for a
 task that did not complete. A redelivered completion carrying the same digest
 and count is a no-op; the same attempt with a different page set is a
-contradiction and is rejected with `409` (`LEASE_CONFLICT` over Kafka). The
-report crosses a trust boundary, so it is rebuilt field by field: unknown keys
+contradiction and is rejected with `409` (`LEASE_CONFLICT` over the event
+broker). The report crosses a trust boundary, so it is rebuilt field by field: unknown keys
 are rejected, `attempt` must be current, `taskId` and `startUrl` must match the
 stored task, auth URLs that embed credentials are refused, and the serialized
 form is capped at 64 KB. Failures keep `task.fail`; they never carry a report.
@@ -412,20 +413,17 @@ specification distinguishes "still running" from "nothing was stored", and a
 failed or cancelled run shows the pages it managed to store without pretending
 it produced a report.
 
-The API requires Kafka; devices do not. With no broker on `KAFKA_BROKERS`
-(default `127.0.0.1:9092`), the API refuses to start with
+The API requires the event broker; devices do not. With no broker reachable at
+`EVENT_BROKER_URL` and no `EVENT_BROKER_API_KEY`, the API refuses to start with
 `StreamUnavailableError`. `explore` and `start` use the authenticated agent
-socket by default and run without any `KAFKA_*` variable. Passing
+socket by default and run without any `EVENT_BROKER_*` variable. Passing
 `--transport kafka` (or `LUXRAY_TASK_TRANSPORT=kafka`) switches a device to the
 broker, and only then is a reachable broker required. Task frames arriving over
 the socket are applied by the dispatcher; a gateway without the tasks module
 answers with `TRANSPORT_UNAVAILABLE` instead of silently dropping them.
 
-Missing topics are created before anything subscribes (3 partitions,
-replication factor 1 by default; `KAFKA_TOPIC_PARTITIONS` and
-`KAFKA_REPLICATION_FACTOR` override that). Existing topics are left alone,
-including their partition count, so a running cluster is never reshaped by a
-restart.
+Missing topics are created before anything subscribes. Existing topics are left
+alone, so a running broker is never reshaped by a restart.
 
 ```bash
 # Create (idempotent), assign, report, and finish.
@@ -502,9 +500,9 @@ unprivileged `node` user.
 
 Koyeb deployment settings, the two required ports, and every environment
 variable are documented in [docs/deployment-koyeb.md](docs/deployment-koyeb.md).
-PostgreSQL and Kafka are external dependencies of the API; it refuses to start
-without them. Devices connect over the authenticated WebSocket and do not need
-Kafka credentials.
+PostgreSQL and the event broker are external dependencies of the API; it
+refuses to start without them. Devices connect over the authenticated WebSocket
+and do not need broker credentials.
 
 ### Deploying the dashboard
 
@@ -527,8 +525,8 @@ the environment variables, and the CORS step are documented in
 The shortest path to a real crawl. `explore` creates an `EXPLORATION` task
 through the agent API, receives the offer on its authenticated agent socket,
 claims the lease it was just issued, and crawls. The API and Postgres must be
-running; the dashboard is only a viewer. The device itself needs no Kafka
-configuration: the API keeps Kafka internally, and only
+running; the dashboard is only a viewer. The device itself needs no
+event-broker configuration: the API keeps the broker internally, and only
 `--transport kafka` makes an agent talk to a broker.
 
 The published CLI connects to hosted Luxray by default. To crawl against the
@@ -612,7 +610,7 @@ or YAML. Read the report back with
 with `GET /v1/workspaces/:workspaceId/tasks/:taskId/openapi`.
 
 The two documents share a 768 KiB transport budget, because a completion frame
-has to fit in one Kafka record. A larger pair is omitted whole rather than
+has to fit in one broker event. A larger pair is omitted whole rather than
 truncated: the API still stores the counts and the omission reason, the
 dashboard says the files are too large to transfer, and the download endpoint
 answers `409` instead of serving a file that claims to describe an API it does
@@ -702,11 +700,11 @@ LUXRAY_WS_URL=ws://127.0.0.1:4001/v1/agent/socket \
   node packages/agent-cli/dist/bin/luxray-agent.js start
 ```
 
-The agent receives task commands on the same authenticated socket. No Kafka
-configuration is needed on the device; `--transport kafka` (or
-`LUXRAY_TASK_TRANSPORT=kafka`) opts into the broker transport, and only then is
-`KAFKA_BROKERS` (comma-separated, default `127.0.0.1:9092`) consulted. The
-start-up banner prints the selected transport.
+The agent receives task commands on the same authenticated socket. No
+event-broker configuration is needed on the device; `--transport kafka` (or
+`LUXRAY_TASK_TRANSPORT=kafka`) opts into the broker transport, and only then are
+`EVENT_BROKER_URL` and `EVENT_BROKER_API_KEY` consulted. The start-up banner
+prints the selected transport.
 
 The agent connects, replays any pending offer, and executes `EXPLORATION` jobs
 with the server-issued lease as the only authority. Dashboard-assigned crawls run

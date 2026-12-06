@@ -2,7 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { StreamUnavailableError } from '../dist/errors.js';
-import { KafkaPublisher, KafkaSubscriber, ensureTopics } from '../dist/kafka.js';
+import { BrokerPublisher, BrokerSubscriber, ensureTopics } from '../dist/broker.js';
 import { streamConfigFromEnv } from '../dist/config.js';
 import { decodeEnvelope, encodeEnvelope } from '../dist/envelope.js';
 
@@ -10,19 +10,20 @@ import { decodeEnvelope, encodeEnvelope } from '../dist/envelope.js';
  * These tests need a broker. They are opt-in so the default suite stays a
  * seconds-long unit run:
  *
- *   docker compose up -d kafka
- *   LUXRAY_KAFKA_INTEGRATION=1 pnpm --filter @luxray/streaming test
+ *   EVENT_BROKER_URL=https://rust-event-broker.bot-keep.xyz \
+ *   EVENT_BROKER_API_KEY=eb_live_... \
+ *   LUXRAY_BROKER_INTEGRATION=1 pnpm --filter @luxray/streaming test
  */
-const enabled = process.env['LUXRAY_KAFKA_INTEGRATION'] === '1';
+const enabled = process.env['LUXRAY_BROKER_INTEGRATION'] === '1';
 
-describe('kafka round trip', { skip: !enabled }, () => {
+describe('event broker round trip', { skip: !enabled }, () => {
   it('publishes a record and hands it to a consumer group', async () => {
-    const config = streamConfigFromEnv({});
-    const topic = `luxray.test.roundtrip`;
+    const config = streamConfigFromEnv(process.env);
+    const topic = `luxray.test.roundtrip.${randomUUID()}`;
     const groupId = `luxray-test-${randomUUID()}`;
 
-    const publisher = new KafkaPublisher(config);
-    const subscriber = new KafkaSubscriber(config, groupId, { fromBeginning: true });
+    const publisher = new BrokerPublisher(config);
+    const subscriber = new BrokerSubscriber(config, groupId, { fromBeginning: true });
 
     try {
       // The real control plane creates topics before subscribing; this test
@@ -72,7 +73,7 @@ describe('kafka round trip', { skip: !enabled }, () => {
   });
 
   it('creates a missing topic once and stays quiet when it already exists', async () => {
-    const config = streamConfigFromEnv({});
+    const config = streamConfigFromEnv(process.env);
     const topic = `luxray.test.ensure.${randomUUID()}`;
     const lines: string[] = [];
     const logger = {
@@ -89,8 +90,7 @@ describe('kafka round trip', { skip: !enabled }, () => {
     assert.match(lines[0] ?? '', new RegExp(topic.replace(/\./g, '\\.')));
 
     // Second run: the topic exists, so nothing is created and nothing is
-    // logged. Creating it again would make the broker answer with an error
-    // that kafkajs prints at ERROR level on every restart.
+    // logged.
     await ensureTopics(config, [topic], logger);
     assert.equal(lines.length, 1);
     // The topic is left behind empty; it is named per run so it cannot collide
@@ -99,10 +99,13 @@ describe('kafka round trip', { skip: !enabled }, () => {
 
   it('fails fast, by name, when no broker answers', async () => {
     const config = streamConfigFromEnv(
-      { KAFKA_BROKERS: '127.0.0.1:65534' },
+      {
+        EVENT_BROKER_URL: 'http://127.0.0.1:65534',
+        EVENT_BROKER_API_KEY: 'eb_live_test',
+      },
       { connectionTimeoutMs: 1_000, retryCount: 0 },
     );
-    const publisher = new KafkaPublisher(config);
+    const publisher = new BrokerPublisher(config);
     const startedAt = Date.now();
 
     await assert.rejects(publisher.connect(), (error: Error) => {

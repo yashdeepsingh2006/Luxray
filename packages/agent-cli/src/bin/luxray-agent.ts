@@ -818,8 +818,8 @@ Or configure environment variables (LUXRAY_AGENT_ID, LUXRAY_AGENT_TOKEN, LUXRAY_
   const artifactRoot = flags.out ? flags.out : join(os.homedir(), '.luxray', 'runs');
   const transportName = resolveTaskTransportName(flags);
   // Devices use the authenticated agent socket by default. Only a deployment
-  // that opts into Kafka needs broker settings, and only then is the streaming
-  // config (and its localhost fallback) ever consulted.
+  // that opts into the event broker needs broker settings, and only then is
+  // the streaming config (and its localhost fallback) ever consulted.
   const streamConfig =
     transportName === 'kafka'
       ? streamConfigFromEnv(process.env, {
@@ -833,7 +833,7 @@ Starting Luxray Agent:
   Name:       ${creds.name}
   Workspace:  ${creds.workspaceId}
   Gateway:    ${wsUrl}
-  Transport:  ${transportName}${streamConfig ? ` (${streamConfig.brokers.join(', ')})` : ' (authenticated socket)'}
+  Transport:  ${transportName}${streamConfig ? ` (${streamConfig.url})` : ' (authenticated socket)'}
   Artifacts:  ${artifactRoot}
 `);
 
@@ -961,7 +961,7 @@ Starting Luxray Agent:
   } catch (err) {
     const hint =
       transportName === 'kafka'
-        ? ' Start it with `docker compose up -d kafka` or point KAFKA_BROKERS at a broker; the default socket transport needs neither.'
+        ? ' Set EVENT_BROKER_URL and EVENT_BROKER_API_KEY to a running broker; the default socket transport needs neither.'
         : '';
     console.error(`Cannot start the ${transportName} task transport: ${(err as Error).message}.${hint}`);
     await client.disconnect().catch(() => {});
@@ -1075,7 +1075,7 @@ Luxray exploration
   Artifacts:    ${artifactRoot}
   Browser:      ${headless ? 'headless' : 'visible'}
   Sign-in:      ${signInLine}
-  Transport:    ${transportName}${streamConfig ? ` (${streamConfig.brokers.join(', ')})` : ' (authenticated socket)'}
+  Transport:    ${transportName}${streamConfig ? ` (${streamConfig.url})` : ' (authenticated socket)'}
   Agent:        ${creds.agentId}
 `);
 
@@ -1231,7 +1231,7 @@ Luxray exploration
   } catch (err) {
     const hint =
       transportName === 'kafka'
-        ? ' Start it with `docker compose up -d kafka` or point KAFKA_BROKERS at a broker; the default socket transport needs neither.'
+        ? ' Set EVENT_BROKER_URL and EVENT_BROKER_API_KEY to a running broker; the default socket transport needs neither.'
         : '';
     console.error(`Cannot start the ${transportName} task transport: ${(err as Error).message}.${hint}`);
     await client.disconnect().catch(() => {});

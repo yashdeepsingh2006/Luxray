@@ -9,17 +9,21 @@ import type {
 /**
  * The transport seam.
  *
- * Declared without any Kafka import on purpose: the dispatcher depends on what
+ * Declared without any broker import on purpose: the dispatcher depends on what
  * it needs (publish a command, publish an event, receive reports and results)
  * and nothing else, so the lease logic can be tested against an in-memory
- * transport and the broker library stays an implementation detail.
+ * transport and the broker client stays an implementation detail.
  *
  * Pages and reports arrive on one topic so a task's page stream and its
- * completion share a partition and therefore an order.
+ * completion share the broker's ordered log.
  */
 export interface StreamHandlers {
-  readonly onReport: (envelope: StreamEnvelope<AgentTaskClientMessage>) => Promise<void>;
-  readonly onResult: (envelope: StreamEnvelope<CrawlPageResult>) => Promise<void>;
+  readonly onReport: (
+    envelope: StreamEnvelope<AgentTaskClientMessage>,
+  ) => Promise<void>;
+  readonly onResult: (
+    envelope: StreamEnvelope<CrawlPageResult>,
+  ) => Promise<void>;
 }
 
 export interface StreamTransport {

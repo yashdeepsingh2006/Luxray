@@ -4,10 +4,15 @@ export class StreamUnavailableError extends Error {
 
   constructor(
     message: string,
-    public readonly brokers: readonly string[],
+    public readonly endpoints: readonly string[],
     public override readonly cause?: unknown,
   ) {
     super(message);
+  }
+
+  /** Kept for callers written against the Kafka implementation. */
+  public get brokers(): readonly string[] {
+    return this.endpoints;
   }
 }
 

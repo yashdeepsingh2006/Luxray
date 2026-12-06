@@ -21,19 +21,21 @@ import { TaskStream } from '../dist/client/task-stream.js';
  *
  * These tests replace the broker with two recorders, which is exactly the seam
  * the class exposes: what matters is the topic, the key, the envelope and which
- * handler a command reaches, not kafkajs' retry loop.
+ * handler a command reaches, not the broker's poll loop.
  */
 
 const AGENT_ID = 'agent_1';
 const WORKSPACE_ID = 'ws_1';
 
 const CONFIG: StreamConfig = {
-  brokers: ['127.0.0.1:9092'],
+  url: 'http://127.0.0.1:8080',
+  apiKey: 'eb_live_test',
   clientId: 'luxray-agent-test',
-  ssl: false,
-  sasl: null,
   connectionTimeoutMs: 1_000,
   retryCount: 1,
+  pollIntervalMs: 250,
+  pollBatchSize: 100,
+  ackTimeoutMs: 60_000,
 };
 
 class RecordingPublisher implements StreamPublisher {
@@ -198,7 +200,9 @@ describe('TaskStream', () => {
       publisher,
       subscriber,
       ensureTopics: async () => {
-        throw new StreamUnavailableError('No broker at 127.0.0.1:9092.', CONFIG.brokers);
+        throw new StreamUnavailableError('No broker at 127.0.0.1:8080.', [
+          CONFIG.url,
+        ]);
       },
       logger: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} },
       handlers: {
