@@ -435,7 +435,7 @@ curl -X POST localhost:8080/v1/consumer-groups/workers/ack \
   - The snapshot never includes API keys, admin tokens, consumer session tokens, event payloads, or request headers.
 - Errors: `401 admin_unauthorized`, `503 admin_disabled`
 
-See [Observability & Metrics](../architecture/observability.md) for counter definitions and boundedness guarantees.
+See the broker's observability and metrics documentation for counter definitions and boundedness guarantees.
 
 ---
 

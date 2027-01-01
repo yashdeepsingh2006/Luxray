@@ -80,18 +80,18 @@ Defined in `packages/shared/src/index.ts`:
 
 ## 4. Endpoint Normalization Engine (`@luxray/normalization`)
 
-Documented in detail at [`docs/endpoint-normalization.md`](file:///d:/programming/NEXT/Luxray/docs/endpoint-normalization.md):
+Documented in detail at [`docs/endpoint-normalization.md`](endpoint-normalization.md):
 - **`UrlParser`**: RFC 3986 URL parsing, origin derivation, empty/trailing slash cleanup, and query extraction.
 - **`SegmentClassifier`**: Conservative heuristics for numeric IDs, UUIDs, ULIDs, ObjectIds, hashes, prefixed IDs, slugs, and static words/versions.
 - **`ParameterNamer`**: Contextual naming (`:productId`, `:reviewId`) and English plural singularization.
 - **`QueryAnalyzer`**: Query value type inference (`string`, `number`, `boolean`, `array`, `null`) and schema tracking across observations.
 - **`EndpointNormalizer`**: Coordinates URL parsing, dynamic detection, parameter naming, and canonical identity generation.
 - **`EndpointAggregator`**: Aggregates thousands of raw `CapturedTransaction` instances into unified endpoint models with latency profiling and status code maps.
-- **Progressive Multi-Observation Clustering**: Design specification in [`docs/progressive-multi-observation-clustering.md`](file:///d:/programming/NEXT/Luxray/docs/progressive-multi-observation-clustering.md).
+- **Progressive Multi-Observation Clustering**: Design specification in [`docs/progressive-multi-observation-clustering.md`](progressive-multi-observation-clustering.md).
 
 ## 5. Request & Response Schema Inference Engine (`@luxray/schema-inference`)
 
-Documented in detail at [`docs/schema-inference.md`](file:///d:/programming/NEXT/Luxray/docs/schema-inference.md):
+Documented in detail at [`docs/schema-inference.md`](schema-inference.md):
 - **Intermediate Representation (IR)**: Decoupled AST supporting `string`, `integer`, `number` (float), `boolean`, `null`, `object`, `array`, `union`, and `any`.
 - **`ContentDetector`**: MIME type validation and safe parsing with strict payload size limits (default 5MB).
 - **`PrimitiveInferencer`**: Scalar classification differentiating between integers and floating point values.
@@ -103,7 +103,7 @@ Documented in detail at [`docs/schema-inference.md`](file:///d:/programming/NEXT
 
 ## 6. API Relationship Discovery Engine (`@luxray/relationship-discovery`)
 
-Documented in detail at [`docs/api-relationship-discovery.md`](file:///d:/programming/NEXT/Luxray/docs/api-relationship-discovery.md):
+Documented in detail at [`docs/api-relationship-discovery.md`](api-relationship-discovery.md):
 - **Resource Identification & Decomposition**: Path segmentation, prefix stripping (`/api`, `/v1`), canonical noun singularization (`singularize`), resource hierarchy extraction, and action verb disambiguation (`activate`, `checkout`, `export`).
 - **Endpoint Classification**: Categorizes endpoints into standard REST patterns (`COLLECTION_READ`, `RESOURCE_READ`, `RESOURCE_CREATE`, `RESOURCE_UPDATE`, `RESOURCE_DELETE`, `NESTED_COLLECTION_READ`, `NESTED_RESOURCE_READ`, `ACTION`, `UNKNOWN`).
 - **Identifier Candidate Extraction**: Traverses path parameters, query parameters, request schemas, and 2xx response schemas (unwrapping common envelopes and array items) to isolate primary and foreign key candidates.
@@ -118,7 +118,7 @@ Documented in detail at [`docs/api-relationship-discovery.md`](file:///d:/progra
 
 ## 7. OpenAPI Specification Generator (`@luxray/openapi-generator`)
 
-Documented in detail at [`docs/openapi-generator.md`](file:///d:/programming/NEXT/Luxray/docs/openapi-generator.md):
+Documented in detail at [`docs/openapi-generator.md`](openapi-generator.md):
 - **OAS 3.1.0 & 3.0.3 Target Dialects**: Generates standards-compliant OpenAPI 3.1.0 documents (using JSON Schema 2020-12 dialect and `type: ['string', 'null']`) or OpenAPI 3.0.3 documents (using `nullable: true`).
 - **Path & Parameter Mapping**: Translates Express-style route parameters (`/users/:userId`) into OpenAPI URI templates (`/users/{userId}`) and synthesizes deterministic, RESTful `operationId`s and tags.
 - **Parameter Schema Inference**: Heuristically detects scalar types and formats (UUID, integer, string) for path parameters based on observed request URL samples, and converts query parameter metadata into OpenAPI `ParameterObject`s with requiredness, types, and sample examples.

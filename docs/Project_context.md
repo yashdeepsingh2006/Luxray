@@ -8,7 +8,7 @@
 
 > Give Luxray a website. Let it explore. Come back to a discovered API.
 
-**Repository:** `D:\programming\NEXT\Luxray`
+**Repository:** `luxray` (pnpm monorepo)
 
 **Current direction:** Autonomous website exploration using a locally installed execution agent, orchestrated by Luxray Cloud.
 

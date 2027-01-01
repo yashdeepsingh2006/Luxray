@@ -6,7 +6,7 @@
 | --- | --- |
 | **Role** | Solo — product, architecture, backend, crawler, CLI, dashboard, deployment |
 | **Timeline** | Nov 2026 – Dec 2026 |
-| **Status** | Live (demo) — dashboard on Vercel, API on Koyeb |
+| **Status** | Live (demo) — dashboard on Vercel, API hosted on Mistral |
 | **Links** | [Live](https://getluxray.vercel.app) · [GitHub](https://github.com/yashdeepsingh2006/Luxray) · [Architecture](docs/architecture.md) |
 | **Stack** | TypeScript, Node.js, NestJS 11, Next.js 16, React 19, PostgreSQL 16, Playwright, Chrome DevTools Protocol, WebSockets, HTTP event broker (Kafka-style topics and consumer groups), pnpm workspaces, Docker, Koyeb, Vercel |
 | **Scale** | Demo deployment with no production traffic yet; 11 workspace projects and ~36.7k lines of source TypeScript |
@@ -147,12 +147,13 @@ TypeScript, Node.js, NestJS, Next.js, React, PostgreSQL, SQL, Playwright, Chrome
 
 ## Run it locally
 
-Prerequisites: Node.js 22+, pnpm 10.15.1, PostgreSQL (or Docker), and a reachable event broker for the API — the API refuses to start without one, so ask the operator for a client URL and key.
+Prerequisites: Node.js 22+, pnpm 10.15.1, PostgreSQL (or Docker), and a reachable event broker for the API — the API refuses to start without one. Ask the operator for a client URL and key, or self-host the broker described in [docs/kafka](docs/kafka/quickstart.md).
 
 ```bash
 pnpm install
 docker compose up -d postgres
-cp .env.example .env          # set JWT_SECRET and EVENT_BROKER_* — the API refuses to start without a broker
+cp apps/api/.env.example apps/api/.env              # set JWT_SECRET and EVENT_BROKER_* — the API refuses to start without a broker
+cp apps/web/.env.example apps/web/.env.local        # dashboard API origin (defaults to http://localhost:4000)
 
 pnpm --filter @luxray/capture-worker run install:browsers
 pnpm --filter @luxray/api db:migrate
@@ -160,7 +161,7 @@ pnpm --filter @luxray/api start:dev   # HTTP :4000, agent WebSocket :4001
 pnpm --filter @luxray/web dev         # dashboard :3000
 ```
 
-Point the dashboard at the API with `NEXT_PUBLIC_API_URL=http://localhost:4000` in `apps/web/.env.local`, then create an account through signup or `SEED_EMAIL=... SEED_PASSWORD=... pnpm --filter @luxray/api db:seed`.
+The dashboard reads `NEXT_PUBLIC_API_URL` from `apps/web/.env.local`. Create an account through signup or `SEED_EMAIL=... SEED_PASSWORD=... pnpm --filter @luxray/api db:seed`.
 
 Register an agent and run a crawl:
 

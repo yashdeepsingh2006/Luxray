@@ -448,8 +448,8 @@ library, and pass the `Authorization` header.
 
 A self-hosted broker can also expose a versioned TCP protocol on port `9092`
 for clients that prefer persistent binary frames. The same API key is sent in
-the request authentication field. See [TCP v1 Protocol](protocol/tcp-v1.md) for
-the frame format and request types.
+the request authentication field. See the broker's TCP v1 protocol
+documentation for the frame format and request types.
 
 On the hosted deployment, TCP is bound to `127.0.0.1:9092` inside the container
 and is not reachable from outside. Remote clients should use the HTTP API.

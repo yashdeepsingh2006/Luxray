@@ -4,9 +4,9 @@ import * as path from 'node:path';
 import { loadEnvironment } from '../load-env';
 
 /**
- * Regression for the setup defect: `cp .env.example .env` is documented, but
- * nothing loaded the file, so every documented command failed unless the
- * caller exported each variable by hand.
+ * Regression for the setup defect: `cp apps/api/.env.example apps/api/.env`
+ * is documented, but nothing loaded the file, so every documented command
+ * failed unless the caller exported each variable by hand.
  *
  * Each test passes its own env object, so nothing leaks between cases and the
  * real process environment is untouched.

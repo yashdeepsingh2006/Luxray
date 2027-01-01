@@ -63,7 +63,7 @@ interface PathTrieNode {
 
 ## 4. Implementation Roadmap
 
-- **Milestone 1 (Complete)**: Single-observation conservative heuristics & static guardrails ([`@luxray/normalization`](file:///d:/programming/NEXT/Luxray/packages/normalization)).
-- **Milestone 2 (Complete)**: Core schema inference & type merging ([`@luxray/schema-inference`](file:///d:/programming/NEXT/Luxray/packages/schema-inference)).
+- **Milestone 1 (Complete)**: Single-observation conservative heuristics & static guardrails ([`@luxray/normalization`](../packages/normalization)).
+- **Milestone 2 (Complete)**: Core schema inference & type merging ([`@luxray/schema-inference`](../packages/schema-inference)).
 - **Future Milestone**: Path Trie clustering engine with retro-active aggregate convergence and confidence scoring.
 

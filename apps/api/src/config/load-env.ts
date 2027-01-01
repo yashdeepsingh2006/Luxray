@@ -5,9 +5,10 @@ import { parseEnv } from 'node:util';
 /**
  * Loads the nearest `.env` file before configuration is read.
  *
- * The documented setup is `cp .env.example .env` at the repository root, but
- * the API runs with `apps/api` as its working directory, so a single relative
- * path would miss the file. We try, in order:
+ * The documented setup is `cp apps/api/.env.example apps/api/.env`, but the
+ * API can also run from the repository root (`cp apps/api/.env.example .env`)
+ * or another working directory, so a single relative path would miss the
+ * file. We try, in order:
  *
  *   1. `LUXRAY_ENV_FILE` when set (absolute or relative to cwd)
  *   2. `<cwd>/.env`                 — when run from the repository root

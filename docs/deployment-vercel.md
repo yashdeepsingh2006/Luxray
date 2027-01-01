@@ -10,7 +10,7 @@ signed-in user's bearer token.
 | `NEXT_PUBLIC_API_URL` | `https://ugly-camel-yashdeepsingh-aeff104d.apps.mistral.run` |
 
 Use the API **origin** only — no `/v1` suffix and no trailing slash. Replace the
-value above if the Koyeb service is recreated and the public domain changes.
+value above if the API service is recreated and its public domain changes.
 
 `NEXT_PUBLIC_*` values are inlined into the JavaScript bundle during the build.
 Changing the variable in Vercel does nothing until the project is redeployed.
@@ -50,7 +50,8 @@ NEXT_PUBLIC_API_URL = https://ugly-camel-yashdeepsingh-aeff104d.apps.mistral.run
 ```
 
 Apply it to **Production** and **Preview**. Add it to **Development** only if
-you use `vercel dev`; local development reads `apps/web/.env.local` instead.
+you use `vercel dev`; local development reads `apps/web/.env.local` instead
+(copy `apps/web/.env.example` to get started).
 
 Do not add a trailing slash. The dashboard builds URLs as
 `${NEXT_PUBLIC_API_URL}/v1/...`, so a trailing slash produces `//v1/...`.
@@ -78,7 +79,7 @@ wildcards in production.
 
 1. Copy the production domain Vercel assigned — currently
    `https://getluxray.vercel.app`. Add your custom domain too if you attach one.
-2. In Koyeb, edit the API service and set:
+2. In the API service's environment settings (Koyeb or another host running the Docker image), set:
 
    ```text
    CORS_ORIGINS=https://getluxray.vercel.app
@@ -107,8 +108,8 @@ preflight.
 ## 5. Verify
 
 1. Open the Vercel production URL.
-2. In the browser devtools **Network** tab, confirm requests go to the Koyeb
-   origin (not `http://localhost:4000`).
+2. In the browser devtools **Network** tab, confirm requests go to the hosted
+   API origin (not `http://localhost:4000`).
 3. Register or sign in. Registration requires `ALLOW_REGISTRATION=true` on the
    API; if it is closed, seed an account instead (see
    [deployment-koyeb.md](deployment-koyeb.md)).
