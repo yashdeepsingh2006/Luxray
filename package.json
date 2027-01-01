@@ -2,6 +2,7 @@
   "name": "luxray-monorepo",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "description": "Luxray - Developer-focused API intelligence and reverse-engineering platform",
   "packageManager": "pnpm@10.15.1",
   "scripts": {

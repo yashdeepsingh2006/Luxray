@@ -170,4 +170,4 @@ npx luxray-agent register --url http://localhost:4000 --ws ws://127.0.0.1:4001/v
 npx luxray-agent explore https://example.com --max-pages 25
 ```
 
-Further reading: [architecture](docs/architecture.md) · [schema inference](docs/schema-inference.md) · [relationship discovery](docs/api-relationship-discovery.md) · [OpenAPI generation](docs/openapi-generator.md) · [Koyeb deployment](docs/deployment-koyeb.md) · [Vercel deployment](docs/deployment-vercel.md) · [security audit](docs/milestone-1-audit.md).
+Further reading: [architecture](docs/architecture.md) · [schema inference](docs/schema-inference.md) · [relationship discovery](docs/api-relationship-discovery.md) · [OpenAPI generation](docs/openapi-generator.md) · [Koyeb deployment](docs/deployment-koyeb.md) · [Vercel deployment](docs/deployment-vercel.md) · [security audit](docs/milestone-1-audit.md) · [contributing](CONTRIBUTING.md) · [MIT license](LICENSE.md).

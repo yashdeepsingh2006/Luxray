@@ -31,9 +31,11 @@ playwright-report/
 blob-report/
 playwright/.cache/
 
-# Documentation: track only the root README and docs/
+# Documentation: track only the root docs and docs/
 *.md
 !/README.md
+!/CONTRIBUTING.md
+!/LICENSE.md
 !/docs/**/*.md
 
 # Local agent tooling metadata
